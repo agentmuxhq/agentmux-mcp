@@ -18,7 +18,7 @@ pub fn setup(name: &str) -> (Arc<Core>, PathBuf) {
 }
 
 pub fn ctx(agent: &str, cwd: &PathBuf) -> CallerCtx {
-    CallerCtx { agent: agent.into(), cwd: cwd.to_string_lossy().into(), hop: 0 }
+    CallerCtx { agent: agent.into(), cwd: cwd.to_string_lossy().into(), hop: 0, parent: None }
 }
 
 pub type Handler = Arc<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;

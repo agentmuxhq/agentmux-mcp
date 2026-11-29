@@ -5,6 +5,7 @@ pub mod core;
 pub mod daemon;
 pub mod engines;
 pub mod gateway;
+pub mod handles;
 pub mod mcp;
 pub mod media;
 pub mod memory;

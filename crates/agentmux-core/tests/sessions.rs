@@ -13,7 +13,7 @@ fn test_core(name: &str) -> (Arc<Core>, String) {
 }
 
 fn ctx(agent: &str, cwd: &str) -> CallerCtx {
-    CallerCtx { agent: agent.into(), cwd: cwd.into(), hop: 0 }
+    CallerCtx { agent: agent.into(), cwd: cwd.into(), hop: 0, parent: None }
 }
 
 fn session_of(core: &Core, ticket: &str) -> String {
@@ -91,8 +91,8 @@ async fn orphaned_wake_tickets_are_swept_but_inbox_ones_are_kept() {
     let room_sess = core.vault.ensure_room(&ws, "main").unwrap();
     let (room, sess) = (room_sess.0, room_sess.1);
     // A CLI-woken agent whose wake never ran, and an inbox-only agent that simply hasn't looked yet.
-    let stuck = core.vault.create_ticket(&sess, &room, "user", "claude", "anyone?", 1, None).unwrap();
-    let inbox = core.vault.create_ticket(&sess, &room, "cursor", "grok", "whenever", 1, None).unwrap();
+    let stuck = core.vault.create_ticket(&sess, &room, "user", "claude", "anyone?", 1, None, false).unwrap();
+    let inbox = core.vault.create_ticket(&sess, &room, "cursor", "grok", "whenever", 1, None, false).unwrap();
     assert_eq!(core.sweep_stale_after(-1), 1);
     assert_eq!(core.vault.ticket(&stuck).unwrap().unwrap()["status"], "expired");
     assert_eq!(core.vault.ticket(&inbox).unwrap().unwrap()["status"], "pending");

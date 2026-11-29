@@ -135,7 +135,7 @@ wait"#,
     assert_eq!(denied["result"]["isError"], true);
 
     // ── a real question answered over HTTP ──
-    let cursor = CallerCtx { agent: "cursor".into(), cwd: dir.join("ws").to_string_lossy().to_string(), hop: 0 };
+    let cursor = CallerCtx { agent: "cursor".into(), cwd: dir.join("ws").to_string_lossy().to_string(), hop: 0, parent: None };
     let ticket = core.start_ticket(&cursor, None, "grok", "whats up with the job hunter bot?", None).unwrap();
     let inbox = rpc(&c, None, Some(TOKEN), call("mux_inbox", json!({}))).await.json::<Value>().await.unwrap();
     let text = inbox["result"]["content"][0]["text"].as_str().unwrap();
@@ -150,6 +150,8 @@ wait"#,
     // ── a second bot has its own identity, inbox and name ──
     let bot = core.vault.add_bot("Job Hunter").unwrap();
     assert_eq!(bot, "grok:job-hunter");
+    // Its token is set in the environment: bound explicitly (`agentmux bot token <id> --adopt`).
+    gw.adopt_token(&bot).unwrap();
     let t_bot = core.start_ticket(&cursor, None, &bot, "private to the job hunter", None).unwrap();
     let inbox2 = rpc(&c, None, Some(TOKEN2), call("mux_inbox", json!({}))).await.json::<Value>().await.unwrap();
     let text2 = inbox2["result"]["content"][0]["text"].as_str().unwrap();

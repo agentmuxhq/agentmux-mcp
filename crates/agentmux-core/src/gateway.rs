@@ -26,6 +26,18 @@ use tokio::process::Command;
 use tokio::sync::{oneshot, Notify};
 
 /// The original bot (`grok`) keeps the pre-multi-bot secret name.
+fn bind_key(agent: &str) -> String {
+    format!("bot.{agent}.token_bind")
+}
+
+/// "<registration start>|<first 16 bytes of SHA-256(token), hex>": which registration a token
+/// belongs to, without storing the token.
+fn token_bind(since: &str, token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h: String = Sha256::digest(token.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{since}|{h}")
+}
+
 fn token_secret(agent: &str) -> String {
     match agent.strip_prefix("grok:") {
         Some(slug) => format!("grok-mcp-token:{slug}"),
@@ -103,7 +115,9 @@ struct Limiter {
 
 pub struct Gateway {
     core: Arc<Core>,
-    tokens: Mutex<HashMap<String, String>>,
+    /// Cached bot tokens: agent → (binding, token). Used only while the vault's binding for the bot
+    /// is unchanged, so a removal, re-add or rotation by any process invalidates it.
+    tokens: Mutex<HashMap<String, (String, String)>>,
     tunnel: Mutex<TunnelState>,
     http: Mutex<Option<String>>,
     /// The task serving HTTP, so the port can be handed back to another AgentMux process.
@@ -132,50 +146,167 @@ impl Gateway {
     // ───────── token ─────────
 
     /// The bearer token one Grok bot presents. Created on first use and kept in the OS keychain.
+    /// A stored token is only valid for the registration it was bound to (`token_bind`); one left
+    /// over from a removed bot of the same name is replaced, never reused.
     pub fn token(&self, agent: &str) -> Result<String> {
         if !crate::providers::remote_access(agent) {
             bail!("'{agent}' does not accept remote connections");
         }
-        if let Some(t) = self.tokens.lock().unwrap().get(agent) {
-            return Ok(t.clone());
+        if let Some(t) = self.valid_token(agent)? {
+            return Ok(t);
         }
-        let t = match secrets::get(&token_secret(agent))? {
-            Some(t) => t,
-            None => {
-                let t = new_token();
-                secrets::set(&token_secret(agent), &t)?;
-                t
-            }
-        };
-        self.tokens.lock().unwrap().insert(agent.to_string(), t.clone());
-        Ok(t)
+        if secrets::externally_managed(&token_secret(agent)) {
+            bail!(
+                "@{agent}'s token comes from the environment ({}) and isn't bound to this registration of the bot. If that value is meant for it, bind it with `agentmux bot token {agent} --adopt`",
+                secrets::env_var_name(&token_secret(agent))
+            );
+        }
+        // Under the lock, look again: another process may have just issued one (two first lookups
+        // must not each make their own), and a token bound to this registration that this process
+        // can't read (it lives in another process's Keychain or environment) must never be
+        // silently replaced: only `--rotate` does that.
+        let lock = self.token_lock(agent)?;
+        if let Some(t) = self.valid_token(agent)? {
+            return Ok(t);
+        }
+        let v = &self.core.vault;
+        let since = v.agent_since(agent)?;
+        if v.setting(&bind_key(agent))?.is_some_and(|b| b.starts_with(&format!("{since}|"))) {
+            bail!("@{agent} has a token, but not one this process can read (it's in another process's Keychain or environment). Use that one, or replace it everywhere with `agentmux bot token {agent} --rotate`");
+        }
+        self.issue_token_locked(agent, lock)
     }
 
-    /// Replace a bot's token; anything holding the old one is locked out immediately.
+    /// Replace a bot's token; anything holding the old one is locked out immediately, in every
+    /// AgentMux process. Fails (and changes nothing) if the token can't actually be replaced: one
+    /// set in the environment, or another change to the same bot's token still in progress.
     pub fn rotate_token(&self, agent: &str) -> Result<String> {
         if !crate::providers::remote_access(agent) {
             bail!("'{agent}' does not accept remote connections");
         }
+        if secrets::externally_managed(&token_secret(agent)) {
+            bail!("@{agent}'s token comes from the environment ({}); rotate it there, then `agentmux bot token {agent} --adopt`", secrets::env_var_name(&token_secret(agent)));
+        }
+        let lock = self.token_lock(agent)?;
+        self.issue_token_locked(agent, lock)
+    }
+
+    /// Bind the token currently stored for `agent` (the Keychain, the secrets file, or its environment
+    /// variable) to its current registration. The only way a binding changes besides issuing a new
+    /// token: an explicit, registration-scoped operation (`agentmux bot token <id> --adopt`). Logins
+    /// never rebind, so a process holding an old environment can't undo it.
+    pub fn adopt_token(&self, agent: &str) -> Result<()> {
+        if !crate::providers::remote_access(agent) {
+            bail!("'{agent}' does not accept remote connections");
+        }
+        let _lock = self.token_lock(agent)?;
+        let v = &self.core.vault;
+        let t = secrets::get(&token_secret(agent))?.ok_or_else(|| anyhow!("no token is stored or set for @{agent}"))?;
+        v.set_setting(&bind_key(agent), &token_bind(&v.agent_since(agent)?, &t))?;
+        v.del_setting(&format!("bot.{agent}.legacy_token"))?;
+        self.tokens.lock().unwrap().remove(agent);
+        Ok(())
+    }
+
+    /// One change to a bot's credentials at a time across processes (`secrets::bot_lock`).
+    fn token_lock(&self, agent: &str) -> Result<std::fs::File> {
+        secrets::bot_lock(agent)
+    }
+
+    /// A new token, under the token lock (held by the caller): the binding is published by
+    /// compare-and-set, then the secret is written and read back. On failure the previous binding is
+    /// restored exactly (a missing one stays missing), so the old token keeps working and a retry
+    /// starts clean.
+    fn issue_token_locked(&self, agent: &str, _lock: std::fs::File) -> Result<String> {
+        let v = &self.core.vault;
+        let key = bind_key(agent);
+        let old = v.setting(&key)?;
         let t = new_token();
-        secrets::set(&token_secret(agent), &t)?;
-        self.tokens.lock().unwrap().insert(agent.to_string(), t.clone());
+        let bind = token_bind(&v.agent_since(agent)?, &t);
+        let published = match &old {
+            None => v.setting_or_insert(&key, &bind)? == bind,
+            Some(o) => v.setting_replace_if(&key, o, &bind)?,
+        };
+        if !published {
+            bail!("another change to @{agent}'s token happened at the same time; run it again");
+        }
+        let written = secrets::set(&token_secret(agent), &t).and_then(|_| secrets::get(&token_secret(agent)));
+        match written {
+            Ok(Some(back)) if back == t => {}
+            other => {
+                let _ = match &old {
+                    None => v.setting_delete_if(&key, &bind),
+                    Some(o) => v.setting_replace_if(&key, &bind, o),
+                };
+                bail!("could not store @{agent}'s new token: {}", match other { Err(e) => e.to_string(), _ => "the stored value didn't change".into() });
+            }
+        }
+        v.del_setting(&format!("bot.{agent}.legacy_token"))?;
+        self.tokens.lock().unwrap().insert(agent.to_string(), (bind, t.clone()));
         Ok(t)
     }
 
-    /// Forget every cached token; the Keychain is read again on the next request.
+    /// The bot's stored token, if it is valid: its fingerprint matches the vault's binding for the
+    /// current registration (`bot.<id>.token_bind` = registration start + token fingerprint).
+    /// Authentication only compares; it never changes a binding. The one exception is adoption of an
+    /// unbound token by a bot that existed before bindings (`bot.<id>.legacy_token`, cleared on
+    /// removal) or the fixed `grok` bot (which can't be removed), once.
+    fn valid_token(&self, agent: &str) -> Result<Option<String>> {
+        let v = &self.core.vault;
+        let key = bind_key(agent);
+        let since = v.agent_since(agent)?;
+        let current = v.setting(&key)?;
+        // A registration removed on this vault never authenticates again (even if a stale sync
+        // brought its start back), cached or not.
+        if v.is_revoked(agent, &since)? {
+            self.tokens.lock().unwrap().remove(agent);
+            return Ok(None);
+        }
+        if let (Some((b, t)), Some(c)) = (self.tokens.lock().unwrap().get(agent), current.as_ref()) {
+            if b == c && b.starts_with(&format!("{since}|")) {
+                return Ok(Some(t.clone()));
+            }
+        }
+        let Some(t) = secrets::get(&token_secret(agent))? else { return Ok(None) };
+        let mine = token_bind(&since, &t);
+        let ok = match &current {
+            Some(c) => *c == mine,
+            None => {
+                let legacy = agent == "grok" || v.setting(&format!("bot.{agent}.legacy_token"))?.as_deref() == Some("1");
+                let adopted = legacy && v.setting_or_insert(&key, &mine)? == mine;
+                if adopted {
+                    v.del_setting(&format!("bot.{agent}.legacy_token"))?;
+                }
+                adopted
+            }
+        };
+        if !ok {
+            return Ok(None);
+        }
+        self.tokens.lock().unwrap().insert(agent.to_string(), (mine, t.clone()));
+        Ok(Some(t))
+    }
+
+    /// Forget every cached token; the stored ones are read (and checked) again on the next request.
     pub fn reload_tokens(&self) {
         self.tokens.lock().unwrap().clear();
     }
 
-    /// Drop a removed bot's token.
-    pub fn forget(&self, agent: &str) {
-        let _ = secrets::delete(&token_secret(agent));
+    /// Drop a removed bot's stored token. `removed_since` is the registration that was removed
+    /// (`Vault::remove_bot`'s result): if a bot has been added under the same id since, its token is
+    /// left alone, so a delayed cleanup never deletes the replacement's. The binding stays in the
+    /// vault either way, so a copy that can't be deleted is still never valid for a later bot.
+    pub fn forget(&self, agent: &str, removed_since: &str) -> Result<()> {
         self.tokens.lock().unwrap().remove(agent);
+        let _lock = self.token_lock(agent)?;
+        let v = &self.core.vault;
+        if v.setting(&format!("bot.{agent}.since"))?.is_some_and(|s| s != removed_since) {
+            return Ok(()); // re-added since: not ours to delete
+        }
+        secrets::delete(&token_secret(agent))
     }
 
-    /// Which bot owns this bearer token? Existing tokens only; nothing is created here. If nothing
-    /// matches, the keychain is read again once, so a token rotated by another process (the CLI)
-    /// takes effect without a restart.
+    /// Which bot owns this bearer token? Existing, currently valid tokens only; nothing is created.
     fn identify(&self, presented: &str) -> Option<String> {
         if let Some(a) = self.identify_once(presented) {
             return Some(a);
@@ -196,13 +327,7 @@ impl Gateway {
             .collect();
         let mut found = None;
         for agent in bots {
-            let cached = self.tokens.lock().unwrap().get(&agent).cloned();
-            let token = match cached {
-                Some(t) => Some(t),
-                None => secrets::get(&token_secret(&agent)).ok().flatten().inspect(|t| {
-                    self.tokens.lock().unwrap().insert(agent.clone(), t.clone());
-                }),
-            };
+            let token = self.valid_token(&agent).ok().flatten();
             // Compare against every bot so timing doesn't reveal which one matched.
             if let Some(t) = token {
                 if ct_eq(presented.as_bytes(), t.as_bytes()) && found.is_none() {
@@ -1105,6 +1230,12 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
         Some(format!("AgentMux's guard blocked this question (rated {p:.2} likely to be a prompt injection). Rephrase it as a plain request."))
     }
 
+    /// Start a fresh rate-limit window (tests that deliberately make many refused requests).
+    #[doc(hidden)]
+    pub fn reset_rate_limits(&self) {
+        *self.limiter.lock().unwrap() = Limiter { window: Instant::now(), total: 0, bad: 0 };
+    }
+
     /// Crude brute-force / flood guard: 300 requests and 10 bad tokens per minute.
     fn admit(&self) -> bool {
         let mut l = self.limiter.lock().unwrap();
@@ -1160,7 +1291,7 @@ async fn mcp_post(State(g): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes
     if g.core.vault.can_ask(&agent) {
         tools.extend_from_slice(ASK_TOOLS);
     }
-    let ctx = CallerCtx { agent: agent.clone(), cwd: config::home().to_string_lossy().to_string(), hop: 0 };
+    let ctx = CallerCtx { agent: agent.clone(), cwd: config::home().to_string_lossy().to_string(), hop: 0, parent: None };
     let handle = |mut item: Value| {
         let g = g.clone();
         let (ctx, tools, agent) = (ctx.clone(), tools.clone(), agent.clone());
@@ -1177,6 +1308,18 @@ async fn mcp_post(State(g): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes
                 if let Some(a) = item["params"]["arguments"].as_object_mut() {
                     a.remove("room");
                     a.remove("session");
+                }
+                // The one exception: a thread handle AgentMux issued to this bot. It is checked before
+                // the question budget and the guard, so an invalid one is refused outright and costs nothing.
+                let handle_ok = match item["params"]["arguments"].get("thread") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(h)) if !h.trim().is_empty() => crate::handles::verify(&g.core.vault, h, &agent).is_ok(),
+                    Some(_) => false,
+                };
+                if !handle_ok {
+                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"isError": true,
+                        "content": [{"type": "text", "text": "invalid_thread_handle: this thread handle was not issued to you"}]}}));
                 }
                 if !g.ask_allowed(&agent) {
                     let id = item.get("id").cloned().unwrap_or(Value::Null);
@@ -1297,4 +1440,98 @@ pub fn port_holder() -> Option<PortHolder> {
     let path = String::from_utf8_lossy(&ps.stdout).trim().to_string();
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     Some(PortHolder { pid, is_self: pid == std::process::id(), agentmux: matches!(name.as_str(), "agentmux" | "agentmux-app" | "agentmux-cli"), path })
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    /// A first issue that fails leaves nothing behind; then eight Gateways rotate one bot's token at
+    /// once: they take turns under the OS lock, the last token reported is the only valid one, and
+    /// any that couldn't get the lock say why. The binding never disagrees with the stored token.
+    #[test]
+    fn concurrent_rotations_never_report_a_dead_token() {
+        let dir = std::env::temp_dir().join(format!("agentmux-token-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: the only test in this crate that touches secrets or these variables.
+        unsafe {
+            std::env::set_var("AGENTMUX_HOME", dir.join("home"));
+            // First a store that can't be written (its folder doesn't exist).
+            std::env::set_var("AGENTMUX_SECRETS_FILE", dir.join("missing").join("secrets.json"));
+        }
+        let vault = Arc::new(crate::vault::Vault::open_at(&dir.join("vault.db"), &dir.join("threads")).unwrap());
+        let core = Core::with_vault(vault);
+        let bot = core.vault.add_bot("Racer").unwrap();
+        // A failed first issue (the secret can't be written) rolls back to no binding at all, not an
+        // empty one, so a retry works. Rotation goes straight to the write, so this exercises it.
+        let e = Gateway::new(core.clone()).rotate_token(&bot).unwrap_err();
+        assert!(e.to_string().contains("could not store"), "{e}");
+        assert_eq!(core.vault.setting(&format!("bot.{bot}.token_bind")).unwrap(), None);
+        unsafe { std::env::set_var("AGENTMUX_SECRETS_FILE", dir.join("secrets.json")) };
+        Gateway::new(core.clone()).token(&bot).unwrap();
+        // The lock lives in the AgentMux home given, not the real one.
+        assert!(dir.join("home/run").join(format!("token-{}.lock", bot.replace(':', "_"))).exists());
+        let results: Vec<Result<String>> = (0..8)
+            .map(|_| {
+                let (c, b) = (core.clone(), bot.clone());
+                std::thread::spawn(move || Gateway::new(c).rotate_token(&b))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        let final_token = Gateway::new(core.clone()).token(&bot).unwrap();
+        let ok: Vec<&String> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        assert!(!ok.is_empty());
+        assert!(ok.contains(&&final_token), "the valid token is one a rotation returned");
+        for r in &results {
+            if let Err(e) = r {
+                assert!(e.to_string().contains("same time") || e.to_string().contains("in progress"), "{e}");
+            }
+        }
+        let g = Gateway::new(core.clone());
+        for t in &ok {
+            assert_eq!(g.identify(t).is_some(), **t == final_token, "only the last reported token works");
+        }
+
+        // A process that can't read the bound token (another process's store) is told so; showing
+        // the token never silently replaces it.
+        let bound = core.vault.setting(&format!("bot.{bot}.token_bind")).unwrap();
+        unsafe { std::env::set_var("AGENTMUX_SECRETS_FILE", dir.join("other-process.json")) };
+        let e = Gateway::new(core.clone()).token(&bot).unwrap_err();
+        assert!(e.to_string().contains("can read"), "{e}");
+        assert_eq!(core.vault.setting(&format!("bot.{bot}.token_bind")).unwrap(), bound, "binding untouched");
+        unsafe { std::env::set_var("AGENTMUX_SECRETS_FILE", dir.join("secrets.json")) };
+        assert_eq!(Gateway::new(core.clone()).token(&bot).unwrap(), final_token);
+
+        // Eight first lookups of a new bot at once: one token, the same for all.
+        let twin = core.vault.add_bot("Twin").unwrap();
+        let firsts: Vec<String> = (0..8)
+            .map(|_| {
+                let (c, b) = (core.clone(), twin.clone());
+                std::thread::spawn(move || Gateway::new(c).token(&b).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert!(firsts.iter().all(|t| *t == firsts[0]), "{firsts:?}");
+
+        // Removed and re-added before a delayed cleanup runs: the cleanup (scoped to the removed
+        // registration) leaves the new bot's token alone.
+        let phoenix = core.vault.add_bot("Phoenix").unwrap();
+        Gateway::new(core.clone()).token(&phoenix).unwrap();
+        let removed = core.vault.remove_bot(&phoenix).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(core.vault.add_bot("Phoenix").unwrap(), phoenix);
+        let fresh = Gateway::new(core.clone()).token(&phoenix).unwrap();
+        Gateway::new(core.clone()).forget(&phoenix, &removed).unwrap();
+        assert!(Gateway::new(core.clone()).identify(&fresh).is_some(), "the replacement's token survives a late cleanup");
+
+        // A registered bot whose registration start is missing gets no history (fails closed).
+        core.vault.del_setting(&format!("bot.{twin}.since")).unwrap();
+        assert_eq!(core.vault.agent_since(&twin).unwrap(), "~");
+        assert_eq!(core.vault.agent_since("grok").unwrap(), "", "the fixed bot has no registration boundary");
+    }
 }

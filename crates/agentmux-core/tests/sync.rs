@@ -85,7 +85,7 @@ async fn two_macs_share_through_a_git_remote() {
     let bot = a.add_bot("Job Hunter").unwrap();
     let (room, sess) = a.ensure_room("/work/checkout-service", "fix/webhook").unwrap();
     a.add_member(&room, "cursor").unwrap();
-    let t = a.create_ticket(&sess, &room, "cursor", "claude", "why is the secret empty?", 1, None).unwrap();
+    let t = a.create_ticket(&sess, &room, "cursor", "claude", "why is the secret empty?", 1, None, false).unwrap();
     a.add_message(&sess, &room, "cursor", Some("claude"), "a2a_request", "why is the secret empty? gho_abcdefghijklmnopqrstuvwxyz0123", None, Some(&t)).unwrap();
     a.set_context(&room, "notes", "deploy notes: check env").unwrap();
     a.set_context(&room, "diff", "SECRETDIFF +STRIPE=1").unwrap();

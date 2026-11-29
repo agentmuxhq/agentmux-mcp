@@ -62,6 +62,33 @@ agentmux bot ask grok:job-hunter off
 
 A bot can only `mux_reply` to tickets addressed to itself.
 
+### Thread handles: follow-ups land in the same thread
+
+Everything AgentMux sends a bot about a piece of work carries a **thread handle**: the webhook context and answer deliveries end with `Thread: wsh_…`, and `mux_ask_peer`, `mux_get_reply`, `mux_inbox`, `mux_updates`, `mux_search`, `mux_brief` and `mux_sessions` results have a `threadHandle` field on every item about a thread. When the bot's user follows up ("is it fixed?"), the bot passes it back as `thread`:
+
+```json
+{"to": "claude", "question": "is it fixed?", "thread": "wsh_sess-…_…"}
+```
+
+The question goes to exactly that thread: no topic routing, no "last conversation" guess, no new thread.
+
+- A handle is signed (HMAC-SHA256) with a per-install key kept in the vault's local settings (never synced) and **bound to the bot it was given to**, including a per-bot salt that is deleted when the bot is removed. Another bot's handle, a handle with a changed thread id, a removed bot's handle, or a `thread` value that isn't a handle string is refused with `invalid_thread_handle`, before the question budget and the guard, and nothing is created.
+- It only names a thread the bot took part in: `threadHandle` appears only on items about such a thread (`mux_sessions` lists the room's other threads without one). Using it doesn't make the bot a member of that product or move its "current product", so `mux_sessions` and `mux_brief` keep their usual scope.
+- **A bot can't share a thread with another bot.** Asking someone in a thread shows them its history, so a question that started with a cloud bot can't bring a bot that isn't already in an existing thread into it (`thread_share_denied`; ask without `thread`, or with `new_session`, for a separate conversation). You and your local agents can still add a bot to any thread.
+- **A bot only continues threads it took part in**, however the thread is chosen (handle, topic routing, pair history): a topic that matches someone else's thread counts as no match, and anything else is refused (`thread_access_denied`). Without a named thread, `mux_brief` lists the bot's own threads instead of the product-wide brief.
+- **A bot added under a removed bot's name starts empty.** Each registration has its own start time (`bot.<id>.since`, kept by sync; bots added before it existed get their first ticket's time): inbox, updates, answers (`mux_get_reply`, answer webhooks), thread notices, search, brief, attachments, pair history and handles only cover what came after it, and the old bot's handles don't verify.
+- A `then` handoff to a bot, and work sent to a bot's webhook, go only to the registration that existed when the question was asked; a bot added later under the same name never receives them.
+- A bot's token is **bound to its registration**: the vault keeps which registration it belongs to and a fingerprint of it (`bot.<id>.token_bind`, never the token itself). Logging in only compares against that binding; nothing changes it except:
+  - **issuing** a token (first `agentmux bot token <id>`, or `--rotate`): under an OS file lock (so two changes never interleave, however slow the Keychain), the binding is published, the token written and read back, and only then reported; a failure restores the previous state exactly;
+  - **adopting** one explicitly: `agentmux bot token <id> --adopt` binds the token set in `AGENTMUX_SECRET_GROK_MCP_TOKEN_<BOT>` (or already stored) to the bot. A token set in the environment can't be rotated by AgentMux (it says so); change the variable, then adopt. A process started with an older value can't use it or undo the adoption, and keeps its old environment: **restart the daemon (or app) with the new value** after adopting, or the bot is refused there;
+  - **upgrading**: bots that existed before bindings keep their current token, adopted once on first use; the original `grok` bot too.
+- Removing a bot keeps its binding, so a copy of its token left in the Keychain or the environment never works for a bot added later under the same name; that bot gets a new token (or an explicit adopt). Adding and removing a bot change its provider entry and registration data in one transaction, and a stored token is only deleted for the registration that was removed. Showing a token never replaces one this process can't read (it says so); only `--rotate` does. `AGENTMUX_SECRETS_FILE` replaces the Keychain with a 0600 JSON file (locked across processes) on headless machines.
+- `mux_reply` accepts the handle too; if one is sent it must be the bot's own handle for that ticket's thread.
+- Everything that descends from a bot's question is **read-only**: the agent it wakes, a `then` handoff, and any question that agent asks in turn (its run passes `AGENTMUX_TICKET` as the parent; a parent that can't be read counts as read-only). The flag is written with the ticket, kept by sync (older dumps get it back for anything a bot asked) and backfilled on upgrade. Such questions never carry the room's git diff or notes on to another bot, and only wake agents whose CLI really runs read-only (a custom adapter needs `read_only_args`).
+- A handle that can't be issued (a vault error) stops the delivery instead of sending it without one: the webhook run fails visibly, an answer stays in `mux_updates`, and a tool result is an error with the read cursor and "delivered" mark left untouched.
+- Only bots allowed to start conversations get the follow-up instruction, in the routine text and in each `Thread:` line; an answer-only bot can't call `mux_ask_peer`.
+- `thread: null` counts as no handle (clients often send null for unset optional fields); any other non-string, blank or invalid value is refused.
+
 **Guard (optional):** with a guard engine on (Jeff, or your writer LLM), each question a bot sends is screened before any local agent is woken. A likely prompt injection is refused and recorded in the **Cloud bots** room. See [Engines](./engines.md).
 
 ## Waking a bot: webhooks

@@ -39,7 +39,7 @@ wake = { binary = "aider", args = ["--message", "{prompt}", "--yes-always"], rea
 | `mcp.kind` | yes | `json-merge` (needs `path` and `key`, a dotted path) or `command` (needs `add` and `remove`) |
 | `wake` | no | Without it the agent is inbox-only: it sees questions when it calls `mux_inbox` |
 | `wake.args` | yes | Must contain `{prompt}`. May use `{workspace}` and `{ticket}` |
-| `wake.read_only_args` | no | Appended unless the room allows edits. Use it to keep wakes read-only |
+| `wake.read_only_args` | no | Appended unless the room allows edits. Use it to keep wakes read-only. **Without it, the agent is never started for a run that must be read-only**: a question that came from a cloud bot, or a run as the writer engine (which can screen bot questions as the LLM guard). A prompt alone can't enforce read-only; such runs fail with a message saying so |
 
 ## Safety
 

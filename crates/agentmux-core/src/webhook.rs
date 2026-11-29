@@ -48,6 +48,12 @@ If the AgentMux tools are not available in this run, say so in your final messag
             " You may also start conversations yourself: call `mux_contacts` to see who is reachable, then `mux_ask_peer` with `to` (an id from mux_contacts, such as `claude`) and your `question`, \
 and use the reply it returns (pass `wait_s` up to 100; if it comes back pending, call `mux_get_reply` with the ticket). Ask only when it helps the task, and one question at a time.",
         );
+        // Only bots that may ask get the follow-up instruction: an answer-only bot can't call mux_ask_peer.
+        s.push_str(
+            " Everything AgentMux sends you about a piece of work carries a thread handle (`Thread: wsh_…`, or a `threadHandle` field). \
+Keep the latest handle for each piece of work in this conversation. When your user follows up about that work (\"is it fixed?\", \"run it again\"), \
+call `mux_ask_peer` with `thread` set to that handle so it lands in the same thread. If you can't tell which piece of work your user means, ask them before calling.",
+        );
     }
     s
 }
@@ -79,10 +85,24 @@ pub fn save(vault: &Vault, agent: &str, url: &str, key: &str) -> Result<()> {
     if key.is_empty() {
         bail!("the webhook key is empty");
     }
+    let _lock = secrets::bot_lock(agent)?;
     secrets::set(&secret_name(agent), key)?;
     vault.set_setting(&url_setting(agent), u.as_str())?;
     vault.set_wake_kind(agent, "webhook")?;
     Ok(())
+}
+
+/// After `Vault::remove_bot` (which already deleted the URL and wake mode with the provider): delete
+/// the removed registration's webhook key, unless a bot has been added under the same id since
+/// (`removed_since` is the removed registration). Under the bot's lock, so a replacement saving its
+/// webhook at the same moment never loses its key.
+pub fn forget(vault: &Vault, agent: &str, removed_since: &str) -> Result<()> {
+    ensure_bot(agent)?;
+    let _lock = secrets::bot_lock(agent)?;
+    if vault.setting(&format!("bot.{agent}.since"))?.is_some_and(|s| s != removed_since) {
+        return Ok(()); // re-added since: its webhook is its own
+    }
+    secrets::delete(&secret_name(agent))
 }
 
 pub fn clear(vault: &Vault, agent: &str) -> Result<()> {
@@ -162,4 +182,17 @@ pub fn build_context(ticket: &Value, room: &Value, diff: &str, notes: &str) -> S
         ticket["id"].as_str().unwrap_or("")
     ));
     c
+}
+
+/// The handle line every bot-facing message carries, and what to do with it. Only a bot allowed
+/// to start conversations (`can_ask`) is told to follow up with mux_ask_peer.
+pub fn thread_line(handle: &str, can_ask: bool) -> String {
+    if can_ask {
+        format!(
+            "Thread: {handle}\nKeep this thread handle with this conversation. When you or your user follow up about this same work, \
+             call mux_ask_peer with `thread` set to it, so the follow-up lands in this exact thread."
+        )
+    } else {
+        format!("Thread: {handle}\n(This names the thread. You answer questions only, so there is nothing to do with it.)")
+    }
 }

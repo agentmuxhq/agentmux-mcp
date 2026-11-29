@@ -33,7 +33,7 @@ fn hook_output_formats() {
     // Something new for Gemini: a question addressed to it.
     let vault = agentmux_core::Vault::open_at(&home.join("vault.db"), &home.join("threads")).unwrap();
     let (room, sess) = vault.ensure_room(&home.to_string_lossy(), "").unwrap();
-    vault.create_ticket(&sess, &room, "claude", "gemini", "Check the release notes?", 1, None).unwrap();
+    vault.create_ticket(&sess, &room, "claude", "gemini", "Check the release notes?", 1, None, false).unwrap();
     let out = run(&home, "gemini", &ev, &[]);
     let v: serde_json::Value = serde_json::from_str(out.trim()).expect("stdout is JSON");
     let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
@@ -41,7 +41,7 @@ fn hook_output_formats() {
     // Told once.
     assert_eq!(run(&home, "gemini", &ev, &[]).trim(), "{}");
     // Inside AgentMux's own headless wake: never consume the user's updates.
-    vault.create_ticket(&sess, &room, "claude", "gemini", "Another one", 1, None).unwrap();
+    vault.create_ticket(&sess, &room, "claude", "gemini", "Another one", 1, None, false).unwrap();
     assert_eq!(run(&home, "gemini", &ev, &[("AGENTMUX_TICKET", "T-x")]).trim(), "{}");
     assert!(run(&home, "gemini", &ev, &[]).contains("Another one"));
     // Unknown targets fail loudly (that's a setup mistake, not a chat).

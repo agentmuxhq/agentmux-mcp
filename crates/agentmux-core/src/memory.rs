@@ -38,11 +38,7 @@ const STOP: &[&str] = &[
 fn allowed_sessions(vault: &Vault, scope: &Scope) -> Result<Option<Vec<String>>> {
     match scope {
         Scope::All => Ok(None),
-        Scope::Participant(agent) => {
-            let c = vault.conn();
-            let mut st = c.prepare("SELECT DISTINCT session_id FROM tickets WHERE sender = ?1 OR recipient = ?1")?;
-            Ok(Some(st.query_map(params![agent], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?))
-        }
+        Scope::Participant(agent) => Ok(Some(vault.participant_sessions(agent)?)),
     }
 }
 

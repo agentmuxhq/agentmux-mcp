@@ -47,12 +47,15 @@ enum Cmd {
         #[arg(default_value = "status")]
         action: String,
     },
-    /// Grok bots: list | add <name> | remove <id> | token <id> [--rotate] | webhook <id> <url> | ask <id> on|off
+    /// Grok bots: list | add <name> | remove <id> | token <id> [--rotate | --adopt] | webhook <id> <url> | ask <id> on|off
     Bot {
         action: String,
         args: Vec<String>,
         #[arg(long)]
         rotate: bool,
+        /// Bind the token already set for this bot (its AGENTMUX_SECRET_* variable, or the stored one) to it
+        #[arg(long)]
+        adopt: bool,
     },
     /// Back up to your own private git repo: status | connect <remote> | now | off
     Sync {
@@ -152,7 +155,7 @@ async fn main() -> Result<()> {
         Cmd::Stop => stop().await,
         Cmd::Status => status().await,
         Cmd::Tunnel { action } => tunnel(&action).await,
-        Cmd::Bot { action, args, rotate } => bot(&action, &args, rotate).await,
+        Cmd::Bot { action, args, rotate, adopt } => bot(&action, &args, rotate, adopt).await,
         Cmd::Sync { action, remote, diffs, manual } => sync_cmd(&action, remote.as_deref(), diffs, manual).await,
         Cmd::Uninstall { keep_configs } => uninstall(keep_configs),
         Cmd::Daemon => agentmux_core::service::run_headless(Core::new()?).await,
@@ -229,7 +232,9 @@ async fn connect_or_spawn() -> Result<UnixStream> {
 fn hello(agent: &str) -> String {
     let hop: i64 = std::env::var("AGENTMUX_HOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| ".".into());
-    format!("{}\n", json!({"agentmux_hello": {"agent": agent, "cwd": cwd, "hop": hop}}))
+    // A run AgentMux woke for a ticket says so: questions it asks inherit that ticket's read-only flag.
+    let ticket = std::env::var("AGENTMUX_TICKET").unwrap_or_default();
+    format!("{}\n", json!({"agentmux_hello": {"agent": agent, "cwd": cwd, "hop": hop, "ticket": ticket}}))
 }
 
 async fn rpc(
@@ -517,7 +522,7 @@ fn read_secret(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-async fn bot(action: &str, args: &[String], rotate: bool) -> Result<()> {
+async fn bot(action: &str, args: &[String], rotate: bool, adopt: bool) -> Result<()> {
     let core = Core::new()?;
     let arg = |i: usize, what: &str| args.get(i).cloned().ok_or_else(|| anyhow::anyhow!("missing {what}"));
     match action {
@@ -539,15 +544,28 @@ async fn bot(action: &str, args: &[String], rotate: bool) -> Result<()> {
         }
         "remove" | "rm" => {
             let id = arg(0, "bot id")?;
-            core.vault.remove_bot(&id)?;
-            let _ = webhook::clear(&core.vault, &id);
-            Gateway::new(core.clone()).forget(&id);
+            let removed = core.vault.remove_bot(&id)?;
+            if let Err(e) = webhook::forget(&core.vault, &id, &removed) {
+                eprintln!("note: couldn't delete {id}'s webhook key ({e})");
+            }
+            if let Err(e) = Gateway::new(core.clone()).forget(&id, &removed) {
+                // Still revoked: the token is bound to the removed registration (see gateway.rs).
+                eprintln!("note: couldn't delete {id}'s stored token ({e}); it can no longer be used either way");
+            }
+            // The running daemon drops its cached copy now (its cache is also keyed by registration).
+            let _ = control("tokens.reload").await;
             println!("✓ removed {id}");
         }
         "token" => {
             let id = arg(0, "bot id")?;
             let gw = Gateway::new(core.clone());
+            if adopt {
+                gw.adopt_token(&id)?;
+            }
             let t = if rotate { gw.rotate_token(&id)? } else { gw.token(&id)? };
+            if rotate || adopt {
+                let _ = control("tokens.reload").await;
+            }
             let url = control("tunnel.status").await.ok().and_then(|s| s["mcpUrl"].as_str().map(String::from));
             println!("MCP URL: {}", url.unwrap_or_else(|| "(start the tunnel first: agentmux tunnel start)".into()));
             println!("Token:   {t}");
@@ -568,7 +586,7 @@ async fn bot(action: &str, args: &[String], rotate: bool) -> Result<()> {
             core.vault.set_can_ask(&id, on)?;
             println!("✓ {id} {} start conversations", if on { "can" } else { "can no longer" });
         }
-        _ => bail!("use: agentmux bot list | add <name> | remove <id> | token <id> [--rotate] | webhook <id> <url> | ask <id> on|off"),
+        _ => bail!("use: agentmux bot list | add <name> | remove <id> | token <id> [--rotate | --adopt] | webhook <id> <url> | ask <id> on|off"),
     }
     Ok(())
 }

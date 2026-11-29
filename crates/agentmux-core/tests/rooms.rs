@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn ctx(agent: &str, cwd: &PathBuf) -> CallerCtx {
-    CallerCtx { agent: agent.into(), cwd: cwd.to_string_lossy().into(), hop: 0 }
+    CallerCtx { agent: agent.into(), cwd: cwd.to_string_lossy().into(), hop: 0, parent: None }
 }
 
 fn room_of(core: &Core, ticket: &str) -> String {

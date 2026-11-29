@@ -153,6 +153,9 @@ async fn handle_conn(core: Arc<Core>, gateway: Option<Arc<Gateway>>, stream: Uni
         agent,
         cwd: h["cwd"].as_str().unwrap_or(".").to_string(),
         hop: h["hop"].as_i64().unwrap_or(0).clamp(0, config::MAX_HOPS),
+        // Claimed by the local shim. It can only make the caller's questions more restricted
+        // (inherit read-only), never less, so it needs no further trust.
+        parent: h["ticket"].as_str().filter(|t| !t.is_empty()).map(String::from),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();

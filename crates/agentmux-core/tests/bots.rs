@@ -14,7 +14,7 @@ fn test_core(name: &str) -> (Arc<Core>, String) {
 }
 
 fn ctx(agent: &str, cwd: &str) -> CallerCtx {
-    CallerCtx { agent: agent.into(), cwd: cwd.into(), hop: 0 }
+    CallerCtx { agent: agent.into(), cwd: cwd.into(), hop: 0, parent: None }
 }
 
 async fn tool(core: &Arc<Core>, who: &CallerCtx, name: &str, args: Value) -> Value {

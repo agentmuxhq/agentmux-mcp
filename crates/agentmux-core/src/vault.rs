@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 const SCHEMA: &str = r#"
@@ -49,6 +50,10 @@ CREATE TABLE IF NOT EXISTS attachments(
   path TEXT, caption TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS notices(
   id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT, room_id TEXT, text TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS am_revoked(
+  agent TEXT NOT NULL, since TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(agent, since));
+CREATE TABLE IF NOT EXISTS am_counter(
+  name TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);
 "#;
 
 /// Settings that travel with a sync. Webhook URLs, tokens and tunnel ids are deliberately absent:
@@ -88,7 +93,9 @@ fn secure_dir(p: &Path) -> Result<()> {
 
 /// Atomic write: tmp file (0600) + fsync + rename.
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    // A private temp file per write, so two writers (processes or threads) never share one.
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -250,30 +257,67 @@ impl Vault {
         if base.is_empty() {
             anyhow::bail!("give the bot a name (letters or numbers)");
         }
-        let c = self.conn.lock().unwrap();
+        // One write transaction (also across processes): the provider and its registration start
+        // appear together, or not at all.
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut id = format!("grok:{base}");
         let mut n = 2;
-        while c.query_row("SELECT 1 FROM providers WHERE id = ?1", params![id], |_| Ok(())).optional()?.is_some() {
+        while tx.query_row("SELECT 1 FROM providers WHERE id = ?1", params![id], |_| Ok(())).optional()?.is_some() {
             id = format!("grok:{base}-{n}");
             n += 1;
         }
-        c.execute(
+        tx.execute(
             "INSERT INTO providers(id, name, wake_kind, calls, family, registered) VALUES(?1, ?2, 'inbox', 0, 'grok', 1)",
             params![id, name],
         )?;
+        // When this registration began: a bot added later under a reused name doesn't inherit the
+        // old bot's threads (`took_part`, `participant_sessions`). A leftover pre-upgrade mark under
+        // this id never applies to a new registration.
+        tx.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", params![format!("bot.{id}.since"), now()])?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", params![format!("bot.{id}.legacy_token")])?;
+        tx.commit()?;
         Ok(id)
     }
 
     /// Delete a bot contact. The fixed agents (including the original `grok`) cannot be removed.
-    pub fn remove_bot(&self, id: &str) -> Result<()> {
+    /// Returns the removed registration's start, so cleanup outside the vault (its stored token) can
+    /// be scoped to that registration. Provider and registration data go in one transaction.
+    pub fn remove_bot(&self, id: &str) -> Result<String> {
         if !id.starts_with("grok:") {
             anyhow::bail!("only added Grok bots can be removed");
         }
-        let c = self.conn.lock().unwrap();
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let since: String = tx.query_row("SELECT value FROM settings WHERE key = ?1", params![format!("bot.{id}.since")], |r| r.get(0)).optional()?.unwrap_or_default();
+        // The removed registration is revoked for good: a stale sync can't bring it (or its token) back.
+        // If its start is missing, the registration its token binding names is revoked instead, and the
+        // binding is dropped: whatever is left can only be used after fresh authorization.
+        if !since.is_empty() {
+            tx.execute("INSERT OR IGNORE INTO am_revoked(agent, since, at) VALUES(?1,?2,?3)", params![id, since, now()])?;
+        } else {
+            let bind: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?1", params![format!("bot.{id}.token_bind")], |r| r.get(0)).optional()?;
+            if let Some(bound_since) = bind.as_deref().and_then(|b| b.split_once('|')).map(|(s, _)| s.to_string()).filter(|s| !s.is_empty()) {
+                tx.execute("INSERT OR IGNORE INTO am_revoked(agent, since, at) VALUES(?1,?2,?3)", params![id, bound_since, now()])?;
+            }
+            tx.execute("DELETE FROM settings WHERE key = ?1", params![format!("bot.{id}.token_bind")])?;
+        }
+        let c = &tx;
         c.execute("DELETE FROM providers WHERE id = ?1", params![id])?;
         c.execute("DELETE FROM room_members WHERE provider_id = ?1", params![id])?;
         c.execute("DELETE FROM settings WHERE key = ?1", params![format!("bot.{id}.can_ask")])?;
-        Ok(())
+        // Its thread handles die with it: a new bot added under the same name gets a new salt.
+        c.execute("DELETE FROM settings WHERE key = ?1", params![format!("handles.salt.{id}")])?;
+        // Nothing of its state carries over to a bot added later under the same name.
+        // Its token binding stays (a retained copy of its token can never match a new registration),
+        // and a bot re-added later is not a pre-upgrade bot that may adopt an unbound token.
+        // Its webhook URL goes too (in this transaction; its key outside the vault, scoped to this
+        // registration: `webhook::forget`). Its wake mode goes with the provider row.
+        for key in [format!("bot.{id}.since"), format!("bot.{id}.legacy_token"), format!("agent.{id}.room"), format!("updates.{id}.seen"), format!("webhook.{id}.url")] {
+            c.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        }
+        tx.commit()?;
+        Ok(since)
     }
 
     /// The agent describes itself (or the user renames it).
@@ -511,9 +555,15 @@ impl Vault {
     /// A message for an agent about its room (renamed, merged): shown in mux_updates and the
     /// Claude Code hook, once.
     pub fn add_notice(&self, agent: &str, room: &str, text: &str) -> Result<()> {
+        self.add_thread_notice(agent, room, None, text)
+    }
+
+    /// A notice about one thread (someone else's question, answer or note in it). It names the
+    /// session, so a cloud bot gets a thread handle with it and can follow up in that thread.
+    pub fn add_thread_notice(&self, agent: &str, room: &str, session: Option<&str>, text: &str) -> Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO notices(agent, room_id, text, created_at) VALUES(?1, ?2, ?3, ?4)",
-            params![agent, room, text, now()],
+            "INSERT INTO notices(agent, room_id, text, created_at, session_id) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![agent, room, text, now(), session],
         )?;
         Ok(())
     }
@@ -576,29 +626,66 @@ impl Vault {
     }
 
     /// The session in this room where `a` and `b` last talked, however long ago.
+    /// Only tickets from the current registrations of both (a re-added bot has no pair history).
     pub fn last_pair_session(&self, room: &str, a: &str, b: &str) -> Result<Option<String>> {
+        let since = self.agent_since(a)?.max(self.agent_since(b)?);
         Ok(self
             .conn
             .lock()
             .unwrap()
             .query_row(
                 "SELECT session_id FROM tickets WHERE room_id = ?1
-                   AND ((sender = ?2 AND recipient = ?3) OR (sender = ?3 AND recipient = ?2))
+                   AND ((sender = ?2 AND recipient = ?3) OR (sender = ?3 AND recipient = ?2)) AND created_at >= ?4
                  ORDER BY created_at DESC LIMIT 1",
-                params![room, a, b],
+                params![room, a, b, since],
                 |r| r.get(0),
             )
             .optional()?)
     }
 
-    /// Did `agent` ask or answer anything in this session?
-    pub fn last_pair_session_any(&self, session: &str, agent: &str) -> Result<bool> {
+    /// Did `agent` (this registration of it) ask or answer anything in this session? The access
+    /// check for a cloud bot's reads (search, brief, attachments) and for issuing it a thread handle.
+    pub fn took_part(&self, session: &str, agent: &str) -> Result<bool> {
+        let since = self.agent_since(agent)?;
         let n: i64 = self.conn.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM tickets WHERE session_id = ?1 AND (sender = ?2 OR recipient = ?2)",
-            params![session, agent],
+            "SELECT COUNT(*) FROM tickets WHERE session_id = ?1 AND (sender = ?2 OR recipient = ?2) AND created_at >= ?3",
+            params![session, agent, since],
             |r| r.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    /// Every session `agent` (this registration of it) took part in.
+    pub fn participant_sessions(&self, agent: &str) -> Result<Vec<String>> {
+        let since = self.agent_since(agent)?;
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT DISTINCT session_id FROM tickets WHERE (sender = ?1 OR recipient = ?1) AND created_at >= ?2")?;
+        Ok(st.query_map(params![agent, since], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Was ticket `t` (a `ticket()` view) created during `agent`'s current registration? A ticket
+    /// from a removed bot that had the same id is never delivered to, or answerable by, its successor.
+    pub fn ticket_is_current(&self, t: &Value, agent: &str) -> Result<bool> {
+        Ok(t["createdAt"].as_str().unwrap_or("") >= self.agent_since(agent)?.as_str())
+    }
+
+    /// Was this registration of `agent` removed (revoked) on this vault?
+    pub fn is_revoked(&self, agent: &str, since: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row("SELECT 1 FROM am_revoked WHERE agent = ?1 AND since = ?2", params![agent, since], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// When the current registration of `agent` began ("" = always: fixed agents and bots added
+    /// before registration times were kept).
+    ///
+    /// An added bot (`grok:<slug>`) always has one (set with the provider, backfilled on upgrade).
+    /// If it's missing (removed, or a removal racing a re-add), the answer fails closed: a start
+    /// after every timestamp, so no history counts as this bot's.
+    pub fn agent_since(&self, agent: &str) -> Result<String> {
+        Ok(match self.setting(&format!("bot.{agent}.since"))? {
+            Some(s) => s,
+            None if agent.starts_with("grok:") => "~".to_string(),
+            None => String::new(),
+        })
     }
 
     /// Threads an agent took part in, with their rooms.
@@ -824,19 +911,22 @@ impl Vault {
         question: &str,
         hop: i64,
         then_to: Option<&str>,
+        read_only: bool,
     ) -> Result<String> {
         let id = new_id("T");
+        // `read_only` is part of the insert, so no reader ever sees the ticket without it.
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tickets(id, session_id, room_id, sender, recipient, question, status, hop, then_to, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9)",
-            params![id, session, room, sender, recipient, question, hop, then_to, now()],
+            "INSERT INTO tickets(id, session_id, room_id, sender, recipient, question, status, hop, then_to, created_at, read_only)
+             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10)",
+            params![id, session, room, sender, recipient, question, hop, then_to, now(), read_only as i64],
         )?;
         Ok(id)
     }
 
     /// The thread two agents last talked in (either one asking), within `days`: (session, room).
     pub fn recent_pair_session(&self, a: &str, b: &str, days: i64) -> Result<Option<(String, String)>> {
-        let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        // Not before either one's current registration (a re-added bot has no pair history).
+        let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339().max(self.agent_since(a)?).max(self.agent_since(b)?);
         Ok(self
             .conn
             .lock()
@@ -856,10 +946,13 @@ impl Vault {
     }
 
     /// How many questions `from` has waiting on `to`.
+    /// Open questions from `from` to `to`, counting only their current registrations (a removed bot's
+    /// leftovers don't fill a new bot's queue).
     pub fn open_tickets_between(&self, from: &str, to: &str) -> Result<i64> {
+        let since = self.agent_since(from)?.max(self.agent_since(to)?);
         let n: i64 = self.conn.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM tickets WHERE sender = ?1 AND recipient = ?2 AND status IN ('pending','running')",
-            params![from, to],
+            "SELECT COUNT(*) FROM tickets WHERE sender = ?1 AND recipient = ?2 AND status IN ('pending','running') AND created_at >= ?3",
+            params![from, to, since],
             |r| r.get(0),
         )?;
         Ok(n)
@@ -878,7 +971,8 @@ impl Vault {
     pub fn ticket(&self, id: &str) -> Result<Option<Value>> {
         let c = self.conn.lock().unwrap();
         Ok(c.query_row(
-            "SELECT id, session_id, room_id, sender, recipient, question, status, hop, then_to, answer, created_at, answered_at
+            "SELECT id, session_id, room_id, sender, recipient, question, status, hop, then_to, answer, created_at, answered_at,
+                    COALESCE(read_only, 0)
              FROM tickets WHERE id = ?1",
             params![id],
             |r| {
@@ -887,7 +981,8 @@ impl Vault {
                     "to": r.get::<_, String>(4)?, "question": r.get::<_, String>(5)?,
                     "status": r.get::<_, String>(6)?, "hop": r.get::<_, i64>(7)?,
                     "then": r.get::<_, Option<String>>(8)?, "answer": r.get::<_, Option<String>>(9)?,
-                    "createdAt": r.get::<_, String>(10)?, "answeredAt": r.get::<_, Option<String>>(11)?}))
+                    "createdAt": r.get::<_, String>(10)?, "answeredAt": r.get::<_, Option<String>>(11)?,
+                    "readOnly": r.get::<_, i64>(12)? != 0}))
             },
         )
         .optional()?)
@@ -914,11 +1009,13 @@ impl Vault {
     }
 
     pub fn inbox(&self, agent: &str) -> Result<Vec<Value>> {
+        // Only this registration's questions: a bot re-added under a reused name starts empty.
+        let since = self.agent_since(agent)?;
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT id, sender, question, room_id, created_at FROM tickets WHERE recipient = ?1 AND status IN ('pending','running') ORDER BY created_at",
+            "SELECT id, sender, question, room_id, created_at FROM tickets WHERE recipient = ?1 AND status IN ('pending','running') AND created_at >= ?2 ORDER BY created_at",
         )?;
-        let rows = st.query_map(params![agent], |r| {
+        let rows = st.query_map(params![agent, since], |r| {
             Ok(json!({"ticket": r.get::<_, String>(0)?, "from": r.get::<_, String>(1)?,
                       "question": r.get::<_, String>(2)?, "room": r.get::<_, String>(3)?,
                       "createdAt": r.get::<_, String>(4)?}))
@@ -931,25 +1028,33 @@ impl Vault {
     /// The first read starts one day back so a new install doesn't replay all history.
     pub fn updates_for(&self, agent: &str, mark_read: bool) -> Result<Vec<Value>> {
         let key = format!("updates.{agent}.seen");
-        let since = self.setting(&key)?.unwrap_or_else(|| (Utc::now() - chrono::Duration::days(1)).to_rfc3339());
+        let cursor = self.setting(&key)?.unwrap_or_else(|| (Utc::now() - chrono::Duration::days(1)).to_rfc3339());
+        // Answers only to questions this registration asked (a late answer to a removed bot's
+        // question isn't its successor's).
+        let registered = self.agent_since(agent)?;
+        let since = cursor.max(registered.clone());
         let mut out: Vec<Value> = {
             let c = self.conn.lock().unwrap();
             let mut st = c.prepare(
-                "SELECT id, 'answer', recipient, status, question, answer, room_id, answered_at FROM tickets
-                   WHERE sender = ?1 AND status IN ('answered','failed') AND answered_at > ?2
+                "SELECT id, 'answer', recipient, status, question, answer, room_id, answered_at, session_id FROM tickets
+                   WHERE sender = ?1 AND status IN ('answered','failed') AND answered_at > ?2 AND created_at >= ?3
                  UNION ALL
-                 SELECT id, 'question', sender, status, question, NULL, room_id, created_at FROM tickets
+                 SELECT id, 'question', sender, status, question, NULL, room_id, created_at, session_id FROM tickets
                    WHERE recipient = ?1 AND status IN ('pending','running') AND created_at > ?2
                  UNION ALL
-                 SELECT 'N-' || id, 'notice', 'agentmux', 'notice', text, NULL, room_id, created_at FROM notices
+                 SELECT 'N-' || id, 'notice', 'agentmux', 'notice', text, NULL, room_id, created_at, session_id FROM notices
                    WHERE agent = ?1 AND created_at > ?2
                  ORDER BY 8 DESC LIMIT 20",
             )?;
-            let rows = st.query_map(params![agent, since], |r| {
-                Ok(json!({"ticket": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+            let rows = st.query_map(params![agent, since, registered], |r| {
+                let mut u = json!({"ticket": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
                           "with": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?,
                           "question": r.get::<_, String>(4)?, "answer": r.get::<_, Option<String>>(5)?,
-                          "room": r.get::<_, String>(6)?, "at": r.get::<_, String>(7)?}))
+                          "room": r.get::<_, String>(6)?, "at": r.get::<_, String>(7)?});
+                if let Some(s) = r.get::<_, Option<String>>(8)? {
+                    u["session"] = json!(s);
+                }
+                Ok(u)
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
@@ -959,11 +1064,57 @@ impl Vault {
             u["withName"] = json!(self.agent_name(&w));
         }
         if mark_read {
-            if let Some(last) = out.last().and_then(|u| u["at"].as_str()) {
-                self.set_setting(&key, last)?;
-            }
+            self.mark_updates_read(agent, &out)?;
         }
         Ok(out)
+    }
+
+    /// Advance `agent`'s updates cursor past `items` (from `updates_for(agent, false)`). Call it only
+    /// once the items have actually been handed over, so a failed response doesn't lose them.
+    pub fn mark_updates_read(&self, agent: &str, items: &[Value]) -> Result<()> {
+        if let Some(last) = items.last().and_then(|u| u["at"].as_str()) {
+            self.set_setting(&format!("updates.{agent}.seen"), last)?;
+        }
+        Ok(())
+    }
+
+    // ---------- run counters ----------
+    // Kept separate so a release test can count exactly what started: local coding workers
+    // (`worker_start`), summary/writer runs (`writer_run`), and Grok routine runs for work
+    // (`bot_work`), answer delivery (`bot_notify`) and admin notices (`bot_notice`).
+
+    /// Count one run. A failed write never stops the run it counts, but it is logged, never silent.
+    pub fn bump(&self, name: &str) {
+        if let Err(e) = self.conn.lock().unwrap().execute(
+            "INSERT INTO am_counter(name, n) VALUES(?1, 1) ON CONFLICT(name) DO UPDATE SET n = n + 1",
+            params![name],
+        ) {
+            tracing::warn!("run counter {name} not recorded: {e}");
+        }
+    }
+
+    /// A run counter: 0 only when nothing was counted; a read error is an error, not a zero.
+    pub fn counter(&self, name: &str) -> Result<i64> {
+        Ok(self.conn.lock().unwrap().query_row("SELECT n FROM am_counter WHERE name = ?1", params![name], |r| r.get(0)).optional()?.unwrap_or(0))
+    }
+
+    /// Delete `key` only if it still holds `value` (compare-and-delete).
+    pub fn setting_delete_if(&self, key: &str, value: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().execute("DELETE FROM settings WHERE key = ?1 AND value = ?2", params![key, value])? == 1)
+    }
+
+    /// Replace `key`'s value with `new` only if it is still `old` (compare-and-set).
+    pub fn setting_replace_if(&self, key: &str, old: &str, new: &str) -> Result<bool> {
+        let n = self.conn.lock().unwrap().execute("UPDATE settings SET value = ?3 WHERE key = ?1 AND value = ?2", params![key, old, new])?;
+        Ok(n == 1)
+    }
+
+    /// Store `value` under `key` unless a value is already there; returns the stored value. Atomic,
+    /// so concurrent first uses agree on one value.
+    pub fn setting_or_insert(&self, key: &str, value: &str) -> Result<String> {
+        let c = self.conn.lock().unwrap();
+        c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?1, ?2)", params![key, value])?;
+        Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))?)
     }
 
     // ---------- settings (non-secret) ----------
@@ -1119,9 +1270,9 @@ impl Vault {
             "room_members": table("SELECT room_id, provider_id FROM room_members ORDER BY room_id, provider_id")?,
             "sessions": table("SELECT id, room_id, title, status, started_at FROM sessions ORDER BY started_at")?,
             "messages": table("SELECT id, session_id, room_id, sender, recipient, kind, text, code, ticket_id, created_at FROM messages ORDER BY created_at, id")?,
-            "tickets": table("SELECT id, session_id, room_id, sender, recipient, question, status, hop, then_to, answer, created_at, answered_at FROM tickets ORDER BY created_at, id")?,
+            "tickets": table("SELECT id, session_id, room_id, sender, recipient, question, status, hop, then_to, answer, created_at, answered_at, read_only FROM tickets ORDER BY created_at, id")?,
             "context": table(&format!("SELECT room_id, kind, content, captured_at FROM context WHERE kind IN ({kinds}) ORDER BY room_id, kind"))?,
-            "settings": table(&format!("SELECT key, value FROM settings WHERE key IN ({allowed}) OR key LIKE 'bot.%.can_ask' ORDER BY key"))?,
+            "settings": table(&format!("SELECT key, value FROM settings WHERE key IN ({allowed}) OR key LIKE 'bot.%.can_ask' OR key LIKE 'bot.%.since' ORDER BY key"))?,
         }))
     }
 
@@ -1134,27 +1285,103 @@ impl Vault {
         let s = |v: &Value, k: &str| v[k].as_str().map(String::from);
         let (mut rooms, mut sessions, mut messages, mut bots) = (0, 0, 0, 0);
 
+        // ── One decision per incoming bot, before anything changes ──
+        // Same: the registration this vault has. New: one this vault doesn't know (and hasn't revoked).
+        // Legacy: from a dump without registration starts (v1.0.6), with no local bot of that id.
+        // Foreign: another registration of the id (another Mac's, a revoked one, or of unknown origin
+        // while a local bot exists): the local bot is left exactly as it is, and the incoming history
+        // is kept under a separate id (`<id>~<registration>`), so it never counts as the local bot's.
+        let incoming: HashMap<String, String> = arr("settings")
+            .iter()
+            .filter_map(|x| {
+                let k = s(x, "key")?;
+                let id = k.strip_prefix("bot.")?.strip_suffix(".since")?.to_string();
+                Some((id, s(x, "value")?))
+            })
+            .collect();
+        // Bots actually registered in the dump (a provider row), as opposed to ids only mentioned in history.
+        let in_dump: std::collections::HashSet<String> = arr("providers").iter().filter_map(|p| s(p, "id")).collect();
+        let mut ids: std::collections::BTreeSet<String> = in_dump.iter().cloned().collect();
+        for t in arr("tickets").iter().chain(arr("messages").iter()) {
+            for k in ["sender", "recipient", "then_to"] {
+                if let Some(v) = s(t, k) {
+                    ids.insert(v);
+                }
+            }
+        }
+        #[derive(Clone, PartialEq)]
+        enum Reg {
+            Same,
+            New(String),
+            Legacy,
+            Foreign(String),
+        }
+        let mut class: HashMap<String, Reg> = HashMap::new();
+        // A history id (`<id>~<registration>`) is already detached from any live bot: kept as is.
+        for id in ids.into_iter().filter(|i| i.starts_with("grok:") && !i.contains('~')) {
+            let local: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?1", params![format!("bot.{id}.since")], |r| r.get(0)).optional()?;
+            let exists = tx.query_row("SELECT 1 FROM providers WHERE id = ?1", params![id], |_| Ok(())).optional()?.is_some();
+            let inc = incoming.get(&id).cloned();
+            let revoked = match &inc {
+                Some(i) => tx.query_row("SELECT 1 FROM am_revoked WHERE agent = ?1 AND since = ?2", params![id, i], |_| Ok(())).optional()?.is_some(),
+                None => false,
+            };
+            // The whole registration start (fractions included), so two registrations never share one.
+            let tag = |i: &str| i.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+            let r = match (&inc, &local) {
+                // Mentioned only in history (a removed bot's tickets): never attributed to a live bot,
+                // whatever is registered here now or later.
+                _ if !in_dump.contains(&id) => Reg::Foreign(inc.as_deref().map(tag).unwrap_or_else(|| "history".into())),
+                (Some(i), _) if revoked => Reg::Foreign(tag(i)),
+                (Some(i), Some(l)) if i == l => Reg::Same,
+                (Some(i), None) if !exists => Reg::New(i.clone()),
+                (Some(i), _) => Reg::Foreign(tag(i)),
+                (None, None) if !exists => Reg::Legacy,
+                (None, _) => Reg::Foreign("legacy".into()),
+            };
+            class.insert(id, r);
+        }
+        let reg = |id: &str| class.get(id).cloned().unwrap_or(Reg::Same);
+        // The id a row is stored under: a foreign registration's rows get their own id.
+        let as_local = |id: Option<String>| -> Option<String> {
+            id.map(|i| match class.get(&i) {
+                Some(Reg::Foreign(t)) => format!("{i}~{t}"),
+                _ => i,
+            })
+        };
+
         for p in arr("providers") {
             let id = s(&p, "id").unwrap_or_default();
-            if id.is_empty() || !(config::is_known_agent(&id) || config::is_grok_family(&id)) {
+            if id.is_empty() || !(config::is_known_agent(&id) || config::is_grok_family(&id)) || matches!(reg(&id), Reg::Foreign(_)) {
                 continue;
             }
             let have: Option<i64> = tx.query_row("SELECT registered FROM providers WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
-            let reg = p["registered"].as_i64().unwrap_or(0);
+            let registered = p["registered"].as_i64().unwrap_or(0);
             match have {
                 None => {
                     // A webhook can't come along (its key lives in the Keychain), so restored bots start inbox-only.
                     tx.execute(
                         "INSERT INTO providers(id, name, wake_kind, calls, description, family, registered) VALUES(?1,?2,'inbox',0,?3,?4,?5)",
-                        params![id, s(&p, "name").unwrap_or_else(|| id.clone()), s(&p, "description"), s(&p, "family"), reg],
+                        params![id, s(&p, "name").unwrap_or_else(|| id.clone()), s(&p, "description"), s(&p, "family"), registered],
                     )?;
                     bots += 1;
                 }
-                Some(0) if reg == 1 => {
+                Some(0) if registered == 1 => {
                     tx.execute(
                         "UPDATE providers SET name = ?2, description = ?3, registered = 1 WHERE id = ?1",
                         params![id, s(&p, "name").unwrap_or_else(|| id.clone()), s(&p, "description")],
                     )?;
+                }
+                _ => {}
+            }
+            // The registration start of a bot this restore creates: its own, or (legacy) now, so no
+            // imported history counts as its own.
+            match reg(&id) {
+                Reg::New(i) => {
+                    tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?1,?2)", params![format!("bot.{id}.since"), i])?;
+                }
+                Reg::Legacy => {
+                    tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?1,?2)", params![format!("bot.{id}.since"), now()])?;
                 }
                 _ => {}
             }
@@ -1166,8 +1393,13 @@ impl Vault {
             )?;
             rooms += n;
         }
+        // Room memberships belong to one registration: only for the same or a new one.
         for m in arr("room_members") {
-            tx.execute("INSERT OR IGNORE INTO room_members(room_id, provider_id) VALUES(?1,?2)", params![s(&m, "room_id"), s(&m, "provider_id")])?;
+            let id = s(&m, "provider_id").unwrap_or_default();
+            if !matches!(reg(&id), Reg::Same | Reg::New(_)) {
+                continue;
+            }
+            tx.execute("INSERT OR IGNORE INTO room_members(room_id, provider_id) VALUES(?1,?2)", params![s(&m, "room_id"), id])?;
         }
         for x in arr("sessions") {
             sessions += tx.execute(
@@ -1178,15 +1410,19 @@ impl Vault {
         for x in arr("messages") {
             messages += tx.execute(
                 "INSERT OR IGNORE INTO messages(id, session_id, room_id, sender, recipient, kind, text, code, ticket_id, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![s(&x, "id"), s(&x, "session_id"), s(&x, "room_id"), s(&x, "sender"), s(&x, "recipient"), s(&x, "kind"), s(&x, "text"), s(&x, "code"), s(&x, "ticket_id"), s(&x, "created_at")],
+                params![s(&x, "id"), s(&x, "session_id"), s(&x, "room_id"), as_local(s(&x, "sender")), as_local(s(&x, "recipient")), s(&x, "kind"), s(&x, "text"), s(&x, "code"), s(&x, "ticket_id"), s(&x, "created_at")],
             )?;
         }
         for x in arr("tickets") {
             let st = s(&x, "status").unwrap_or_default();
             let st = if st == "pending" || st == "running" { "expired".to_string() } else { st };
+            // Read-only survives the trip. A dump from before the flag existed (or one that lost it)
+            // gets it back for anything a cloud bot asked.
+            let sender = s(&x, "sender").unwrap_or_default();
+            let ro = x["read_only"].as_i64().unwrap_or(0) != 0 || is_bot_id(&sender);
             tx.execute(
-                "INSERT OR IGNORE INTO tickets(id, session_id, room_id, sender, recipient, question, status, hop, then_to, answer, created_at, answered_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                params![s(&x, "id"), s(&x, "session_id"), s(&x, "room_id"), s(&x, "sender"), s(&x, "recipient"), s(&x, "question"), st, x["hop"].as_i64().unwrap_or(0), s(&x, "then_to"), s(&x, "answer"), s(&x, "created_at"), s(&x, "answered_at")],
+                "INSERT OR IGNORE INTO tickets(id, session_id, room_id, sender, recipient, question, status, hop, then_to, answer, created_at, answered_at, read_only) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![s(&x, "id"), s(&x, "session_id"), s(&x, "room_id"), as_local(Some(sender)), as_local(s(&x, "recipient")), s(&x, "question"), st, x["hop"].as_i64().unwrap_or(0), as_local(s(&x, "then_to")), s(&x, "answer"), s(&x, "created_at"), s(&x, "answered_at"), ro as i64],
             )?;
         }
         for x in arr("context") {
@@ -1195,11 +1431,27 @@ impl Vault {
                 params![s(&x, "room_id"), s(&x, "kind"), s(&x, "content"), s(&x, "captured_at")],
             )?;
         }
+        let mut legacy_can_ask: std::collections::HashSet<String> = Default::default();
         for x in arr("settings") {
             if let (Some(k), Some(v)) = (s(&x, "key"), s(&x, "value")) {
-                if SYNC_SETTINGS.contains(&k.as_str()) || (k.starts_with("bot.") && k.ends_with(".can_ask")) {
+                let can_ask_of = k.strip_prefix("bot.").and_then(|r| r.strip_suffix(".can_ask")).map(String::from);
+                if SYNC_SETTINGS.contains(&k.as_str()) {
                     tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?1,?2)", params![k, v])?;
+                } else if let Some(id) = can_ask_of {
+                    // A registration's own switch: kept for the same, a new or a legacy registration
+                    // (an explicit "answer only" from an old dump stays so); never from a foreign one.
+                    if matches!(reg(&id), Reg::Same | Reg::New(_) | Reg::Legacy) {
+                        tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?1,?2)", params![k, v])?;
+                        legacy_can_ask.insert(id);
+                    }
                 }
+                // Registration starts are never merged: they're decided above, per bot.
+            }
+        }
+        // A legacy bot whose dump says nothing about asking starts answer-only, until you allow it.
+        for (id, r) in &class {
+            if *r == Reg::Legacy && !legacy_can_ask.contains(id) {
+                tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?1,'0')", params![format!("bot.{id}.can_ask")])?;
             }
         }
         tx.commit()?;
@@ -1268,10 +1520,80 @@ fn migrate(conn: &Connection) -> Result<()> {
         // topic lands in it.
         conn.execute("ALTER TABLE sessions ADD COLUMN topic TEXT", [])?;
     }
+    let tcols: Vec<String> = conn
+        .prepare("PRAGMA table_info(tickets)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    if !tcols.iter().any(|c| c == "read_only") {
+        // Set when a ticket descends from a cloud bot's question: the agent it wakes never gets edit
+        // rights and no room diff/notes are sent on to another bot. Inherited along handoffs.
+        conn.execute("ALTER TABLE tickets ADD COLUMN read_only INTEGER DEFAULT 0", [])?;
+    }
+    let ncols: Vec<String> = conn
+        .prepare("PRAGMA table_info(notices)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    if !ncols.iter().any(|c| c == "session_id") {
+        // The thread a notice is about, so a bot can follow it back exactly (thread handles).
+        conn.execute("ALTER TABLE notices ADD COLUMN session_id TEXT", [])?;
+    }
+    backfill_bot_since(conn)?;
+    mark_legacy_tokens(conn)?;
+    // Tickets from before the flag: anything a cloud bot asked is read-only (so a late answer to one
+    // can't start a writable handoff). Idempotent, and it only ever tightens.
+    conn.execute("UPDATE tickets SET read_only = 1 WHERE read_only IS NOT 1 AND (sender = 'grok' OR sender LIKE 'grok:%')", [])?;
     // Every existing room's folder is already filed under it (rooms predating room_folders).
     conn.execute("INSERT OR IGNORE INTO room_folders(path, room_id) SELECT workspace_path, id FROM rooms WHERE workspace_path != ''", [])?;
     conn.execute("UPDATE providers SET family = CASE WHEN id = 'grok' OR id LIKE 'grok:%' THEN 'grok' ELSE id END WHERE family IS NULL", [])?;
     Ok(())
+}
+
+/// Once, when registration starts first arrive (upgrade): each existing bot gets its first ticket's
+/// time (or now). That history is its own as far as anyone can tell (the documented legacy limit).
+/// Never again afterwards: a bot that later lacks a start (unknown origin) fails closed
+/// (`agent_since` → "~") across reopens, instead of inheriting a predecessor's tickets.
+fn backfill_bot_since(conn: &Connection) -> Result<()> {
+    // Check, work and marker in one transaction: an interrupted upgrade leaves nothing marked done,
+    // so the next open simply does it again.
+    let tx = conn.unchecked_transaction()?;
+    let done: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = 'registration.backfill_v1'", [], |r| r.get(0)).optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO settings(key, value)
+         SELECT 'bot.' || p.id || '.since',
+                COALESCE((SELECT MIN(t.created_at) FROM tickets t WHERE t.sender = p.id OR t.recipient = p.id), ?1)
+         FROM providers p WHERE p.id LIKE 'grok:%'",
+        params![now()],
+    )?;
+    tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('registration.backfill_v1', ?1)", params![now()])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Once, when token bindings first arrive: the bots that exist now (and may hold a token from
+/// before bindings) may adopt that token on first use (`bot.<id>.legacy_token`). Bots added later,
+/// or removed and re-added, never adopt an unbound token: they're issued one or bound explicitly.
+fn mark_legacy_tokens(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let done: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = 'tokens.binding_v1'", [], |r| r.get(0)).optional()?;
+    if done.is_none() {
+        tx.execute(
+            "INSERT OR IGNORE INTO settings(key, value)
+             SELECT 'bot.' || id || '.legacy_token', '1' FROM providers
+             WHERE id LIKE 'grok:%' AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'bot.' || providers.id || '.token_bind')",
+            [],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('tokens.binding_v1', ?1)", params![now()])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// A cloud bot's id (`grok`, `grok:<slug>`), matching `providers::remote_access` for SQL backfills.
+fn is_bot_id(id: &str) -> bool {
+    id == "grok" || id.starts_with("grok:")
 }
 
 fn default_wake_kind(id: &str) -> &'static str {

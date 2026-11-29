@@ -185,9 +185,11 @@ pub async fn complete(vault: &Vault, system: &str, prompt: &str) -> Result<Strin
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}), 180).await?;
             v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string()
         }
+        // An agent as the writer is always restricted: it only writes text, and what it reads can
+        // carry a cloud bot's words (the guard screens bot questions with it).
         "agent" => {
             let full = format!("{system}\n\n{prompt}");
-            crate::wakers::run_wake(&e.agent, &full, &crate::config::home().to_string_lossy(), false, &[]).await?
+            crate::wakers::run_wake(&e.agent, &full, &crate::config::home().to_string_lossy(), false, true, &[], Some((vault, "writer_run"))).await?
         }
         _ => bail!("no writer engine is enabled"),
     };

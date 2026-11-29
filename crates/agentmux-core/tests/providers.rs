@@ -91,7 +91,7 @@ async fn updates_are_told_once() {
     let vault = std::sync::Arc::new(Vault::open_at(&d.join("vault.db"), &d.join("threads")).unwrap());
     let core = Core::with_vault(vault.clone());
     let ws = d.join("ws").to_string_lossy().to_string();
-    let ctx = |a: &str| CallerCtx { agent: a.into(), cwd: ws.clone(), hop: 0 };
+    let ctx = |a: &str| CallerCtx { agent: a.into(), cwd: ws.clone(), hop: 0, parent: None };
 
     // Claude asks Grok (inbox-only here), Grok answers late; Grok asks Claude something.
     let t1 = core.start_ticket(&ctx("claude"), None, "grok", "is the build green?", None).unwrap();

@@ -11,7 +11,8 @@ mux_inbox/mux_reply to answer questions addressed to you, and mux_read_context /
 If mux_ask_peer comes back pending, keep calling mux_get_reply (it waits up to 110 s each time) until it is answered, unless the user asks you to stop. \
 At the start of a turn, call mux_updates if you may be waiting on another agent: it lists replies and questions that arrived since you last checked. \
 Conversations are grouped into sessions by topic: pass a short `topic` to mux_ask_peer (for example \"release plan\" or \"QA\"), \
-reuse the same wording to continue that conversation later (mux_sessions lists the room's topics), and set new_session only when the user asks for a fresh one.";
+reuse the same wording to continue that conversation later (mux_sessions lists the room's topics), and set new_session only when the user asks for a fresh one. \
+If AgentMux gave you a thread handle (`wsh_…`) for some work, pass it as `thread` to mux_ask_peer when following up about that work: it goes to exactly that thread.";
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": desc,
@@ -48,6 +49,7 @@ pub fn tools() -> Vec<Value> {
                 "topic": {"type": "string", "description": "Short name of what this conversation is about, e.g. \"release plan\" or \"QA\". Questions on the same topic go to the same session, even days later; a new topic gets its own session. Reuse names from mux_sessions"},
                 "new_session": {"type": "boolean", "description": "Start a fresh session even if one on this topic exists. Only when the user asks for a new one"},
                 "session": {"type": "string", "description": "Continue this exact session id. Without topic or session, you continue the session where you last talked with this agent"},
+                "thread": {"type": "string", "description": "A thread handle (wsh_…) AgentMux gave you with an earlier answer, question or update. Pass it when you follow up about that same work: the question goes to exactly that thread"},
                 "then": {"type": "string", "description": "Optionally forward the answer to this agent next"}
             }),
             &["to", "question"],
@@ -117,7 +119,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "mux_reply",
             "Answer a question from your inbox.",
-            json!({"ticket": {"type": "string"}, "text": {"type": "string"}, "code": {"type": "string"}, "attachments": {"type": "array", "description": "Images, audio, video or PDFs: [{path} for a file on this Mac, or {data: base64, name, mime}], each with an optional caption", "items": {"type": "object"}}}),
+            json!({"ticket": {"type": "string"}, "text": {"type": "string"}, "code": {"type": "string"}, "thread": {"type": "string", "description": "Optional: the thread handle (wsh_…) that came with this question. If given, it must match the ticket's thread"}, "attachments": {"type": "array", "description": "Images, audio, video or PDFs: [{path} for a file on this Mac, or {data: base64, name, mime}], each with an optional caption", "items": {"type": "object"}}}),
             &["ticket", "text"],
         ),
         tool(
@@ -183,7 +185,25 @@ pub async fn handle_scoped(core: &Arc<Core>, ctx: &CallerCtx, req: Value, allowe
                 err(&format!("tool '{name}' is not available on this connection"))
             } else {
                 match call_tool(core, ctx, &name, &args).await {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        // A cloud bot gets a thread handle with every item about a thread, so its
+                        // follow-up can name that exact thread (see handles.rs). Tools that mark
+                        // something delivered (mux_ask_peer, mux_get_reply, mux_updates) attach
+                        // their handles themselves, before marking.
+                        // Signing failures fail the call: a bot must never get a result it believes it
+                        // can follow up on without the handle that makes the follow-up land.
+                        let handled = if crate::providers::remote_access(&ctx.agent)
+                            && matches!(
+                                name.as_str(),
+                                "mux_inbox" | "mux_search" | "mux_brief" | "mux_sessions"
+                            ) {
+                            attach_handles(core, &ctx.agent, &mut v)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(e) = handled {
+                            return reply(err(&format!("could not issue thread handles: {e}")));
+                        }
                         let mut out = ok(&v);
                         // Multimodal agents on this Mac see attached images, not just their names.
                         if !crate::providers::remote_access(&ctx.agent) {
@@ -270,6 +290,17 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             let mut session = arg_str(a, "session").filter(|s| !s.is_empty()).map(String::from);
             let mut new_session = a.get("new_session").and_then(|v| v.as_bool()).unwrap_or(false);
             let local = !crate::providers::remote_access(&ctx.agent);
+            // A thread handle names the exact thread: no routing, no pair guess. An invalid or
+            // foreign handle is an error, never a silent fallback to routing.
+            let via_handle = match a.get("thread") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(h)) if !h.trim().is_empty() => {
+                    session = Some(crate::handles::verify(&core.vault, h, &ctx.agent)?);
+                    new_session = false;
+                    true
+                }
+                Some(_) => bail!("invalid_thread_handle: `thread` must be a handle string (wsh_…)"),
+            };
             // Which product. A room named by the agent (creating it if the user picked a new name),
             // or, for agents not running in a project folder, the router reading the conversation.
             let mut room_hint: Option<String> = None;
@@ -320,7 +351,11 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
                 (Some(t), None) if !new_session => {
                     let (room, _) = core.resolve_room(ctx, room_arg)?;
                     match crate::router::route(&core.vault, &ctx.agent, &room, t, q, !crate::providers::remote_access(&ctx.agent)).await? {
-                        crate::router::Route::Use { session: s, .. } => session = Some(s),
+                        // A bot only continues threads it took part in: a topic match on someone
+                        // else's thread counts as no match (start_ticket_with refuses it anyway).
+                        crate::router::Route::Use { session: s, .. } if local || core.vault.took_part(&s, &ctx.agent)? => session = Some(s),
+                        crate::router::Route::Use { .. } if pair.is_some() => session = pair.as_ref().map(|p| p.0.clone()),
+                        crate::router::Route::Use { .. } => new_session = true,
                         // A bot can't ask the user which thread: unless the topic clearly matches
                         // another thread, it stays in the conversation it's in (new_session for a fresh one).
                         crate::router::Route::New | crate::router::Route::Ask { .. } if !local && pair.is_some() => session = pair.as_ref().map(|p| p.0.clone()),
@@ -331,8 +366,8 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
                         }
                     }
                 }
-                // The user answered an earlier "which thread?".
-                (Some(t), Some(s)) => {
+                // The user answered an earlier "which thread?" (a handle is not an answer to that).
+                (Some(t), Some(s)) if !via_handle => {
                     if let Some(room) = core.vault.session_room(s)? {
                         crate::router::resolve(&core.vault, &ctx.agent, &room, t, s)?;
                     }
@@ -353,6 +388,8 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             if let Some(title) = core.vault.session_title(t["sessionId"].as_str().unwrap_or(""))? {
                 view["thread"] = json!(title);
             }
+            bot_handles(core, ctx, &mut view)?;
+            core.mark_delivered(&t)?;
             // Nothing can wake an inbox-only agent (Claude Desktop, a bot without a webhook): say
             // so plainly, so the asker doesn't think it's stuck, and tell it the user was asked.
             if view["status"] == "pending" {
@@ -385,7 +422,7 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             let att = crate::media::get(&core.vault, id)?.ok_or_else(|| anyhow::anyhow!("unknown attachment '{id}'"))?;
             if crate::providers::remote_access(&ctx.agent) {
                 let sess = crate::media::session_of(&core.vault, id)?.unwrap_or_default();
-                if !core.vault.last_pair_session_any(&sess, &ctx.agent)? {
+                if !core.vault.took_part(&sess, &ctx.agent)? {
                     bail!("that attachment isn't in a thread you took part in");
                 }
                 let bytes = std::fs::read(att["path"].as_str().unwrap_or(""))?;
@@ -419,11 +456,13 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             let id = arg_str(a, "ticket").unwrap_or("");
             let wait = a.get("wait_s").and_then(|v| v.as_u64()).unwrap_or(0);
             let t = core.wait_ticket(id, wait).await?;
-            if t["from"] != ctx.agent.as_str() {
+            if t["from"] != ctx.agent.as_str() || !core.vault.ticket_is_current(&t, &ctx.agent)? {
                 bail!("ticket {id} was not asked by you");
             }
             let mut view = ticket_view(&t);
             add_answer_attachments(core, &t, &mut view);
+            bot_handles(core, ctx, &mut view)?;
+            core.mark_delivered(&t)?;
             Ok(view)
         }
         "mux_register" => {
@@ -439,16 +478,33 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
         }
         "mux_updates" => {
             let mark = a.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true);
-            let items = core.vault.updates_for(&ctx.agent, mark)?;
-            Ok(json!({"count": items.len(), "updates": items,
-                      "note": if items.is_empty() { "Nothing new." } else { "Questions addressed to you: answer them with mux_reply." }}))
+            let items = core.vault.updates_for(&ctx.agent, false)?;
+            let mut v = json!({"count": items.len(), "updates": items,
+                      "note": if items.is_empty() { "Nothing new." } else { "Questions addressed to you: answer them with mux_reply." }});
+            // The cursor moves only once the response (with its handles) is ready.
+            bot_handles(core, ctx, &mut v)?;
+            if mark {
+                core.vault.mark_updates_read(&ctx.agent, v["updates"].as_array().map(Vec::as_slice).unwrap_or(&[]))?;
+            }
+            Ok(v)
         }
         "mux_reply" => {
             let id = arg_str(a, "ticket").unwrap_or("");
             let text = arg_str(a, "text").unwrap_or("");
             let Some(t) = core.vault.ticket(id)? else { bail!("unknown ticket {id}") };
-            if t["to"] != ctx.agent.as_str() {
+            // Addressed to this registration of the agent (not a removed bot that had its name).
+            if t["to"] != ctx.agent.as_str() || !core.vault.ticket_is_current(&t, &ctx.agent)? {
                 bail!("ticket {id} is not addressed to you");
+            }
+            // A handle sent along must name this ticket's thread: a mismatch is an error, not ignored.
+            match a.get("thread") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(h)) if !h.trim().is_empty() => {
+                    if crate::handles::verify(&core.vault, h, &ctx.agent)? != t["sessionId"].as_str().unwrap_or("") {
+                        bail!("invalid_thread_handle: that handle names another thread than ticket {id}");
+                    }
+                }
+                Some(_) => bail!("invalid_thread_handle: `thread` must be a handle string (wsh_…)"),
             }
             let (ids, desc) = store_attachments(core, ctx, a)?;
             let body = if desc.is_empty() { text.to_string() } else { format!("{text}\n{desc}") };
@@ -473,6 +529,48 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
         }
         _ => bail!("unknown tool '{name}'"),
     }
+}
+
+/// `attach_handles` for a cloud bot caller; nothing for agents on this Mac.
+fn bot_handles(core: &Arc<Core>, ctx: &CallerCtx, v: &mut Value) -> Result<()> {
+    if crate::providers::remote_access(&ctx.agent) {
+        attach_handles(core, &ctx.agent, v)?;
+    }
+    Ok(())
+}
+
+/// Add `threadHandle: wsh_…` (bound to `agent`) to every item that names a ticket or a thread
+/// (`session` / `sessionId`), recursively. Only called for results the bot is already allowed to see.
+fn attach_handles(core: &Arc<Core>, agent: &str, v: &mut Value) -> Result<()> {
+    match v {
+        Value::Array(items) => {
+            for x in items.iter_mut() {
+                attach_handles(core, agent, x)?;
+            }
+        }
+        Value::Object(map) => {
+            let mut session = ["session", "sessionId"].iter().find_map(|k| map.get(*k).and_then(|s| s.as_str()).filter(|s| s.starts_with("sess-")).map(String::from));
+            if session.is_none() {
+                if let Some(tid) = map.get("ticket").and_then(|t| t.as_str()).filter(|t| !t.starts_with("N-")) {
+                    session = core.vault.ticket(tid)?.and_then(|t| t["sessionId"].as_str().map(String::from));
+                }
+            }
+            // Only for a thread this bot took part in: listing a room's threads (mux_sessions)
+            // must not hand out a key to the others.
+            if let Some(s) = session {
+                if core.vault.took_part(&s, agent)? {
+                    map.insert("threadHandle".into(), json!(crate::handles::issue(&core.vault, &s, agent)?));
+                }
+            }
+            for (_, x) in map.iter_mut() {
+                if x.is_array() || x.is_object() {
+                    attach_handles(core, agent, x)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn ticket_view(t: &Value) -> Value {
@@ -509,8 +607,19 @@ async fn brief(core: &Arc<Core>, ctx: &CallerCtx, a: &Value) -> Result<Value> {
         None
     };
     let Some(session) = session else {
-        // No thread asked for: the product brief.
+        // No thread asked for: the product brief. It summarises every thread in the product, so a
+        // cloud bot doesn't get it: it gets the threads it took part in, to pick one from.
         let (room, _) = core.resolve_room(ctx, arg_str(a, "room"))?;
+        if let memory::Scope::Participant(agent) = &scope {
+            let mut mine = vec![];
+            for s in core.vault.session_list(&room)? {
+                if core.vault.took_part(s["session"].as_str().unwrap_or(""), agent)? {
+                    mine.push(s);
+                }
+            }
+            return Ok(json!({"room": room, "threads": mine,
+                             "note": "Pick one of your threads: call mux_brief again with its `session`, or with `query` / `topic`."}));
+        }
         let b = match memory::brief_of(&core.vault, &room)? {
             Some(b) => b,
             None => memory::brief(&core.vault, &room).await?,
@@ -518,7 +627,7 @@ async fn brief(core: &Arc<Core>, ctx: &CallerCtx, a: &Value) -> Result<Value> {
         return Ok(json!({"room": room, "brief": b}));
     };
     if let memory::Scope::Participant(agent) = &scope {
-        let took_part: bool = core.vault.last_pair_session_any(&session, agent)?;
+        let took_part: bool = core.vault.took_part(&session, agent)?;
         if !took_part {
             anyhow::bail!("that thread isn't one you took part in");
         }
@@ -618,6 +727,8 @@ async fn ask_all(core: &Arc<Core>, ctx: &CallerCtx, a: &Value) -> Result<Value> 
                 let mut v = ticket_view(&t);
                 v["to"] = json!(m);
                 add_answer_attachments(core, &t, &mut v);
+                bot_handles(core, ctx, &mut v)?;
+                core.mark_delivered(&t)?;
                 results.push(v);
             }
             Err(e) => results.push(json!({"to": m, "status": "error", "error": e.to_string()})),

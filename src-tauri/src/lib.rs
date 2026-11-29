@@ -99,7 +99,7 @@ fn err<T: std::fmt::Display>(e: T) -> String {
 }
 
 fn user_ctx(cwd: &str) -> CallerCtx {
-    CallerCtx { agent: "user".into(), cwd: cwd.to_string(), hop: 0 }
+    CallerCtx { agent: "user".into(), cwd: cwd.to_string(), hop: 0, parent: None }
 }
 
 fn room_workspace(core: &Core, room: &str) -> Result<String, String> {
@@ -525,9 +525,13 @@ async fn remove_bot(state: State<'_, AppState>, id: String) -> Result<(), String
     let (vault, gw) = (state.core.vault.clone(), state.gateway.clone());
     let core = state.core.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        vault.remove_bot(&id).map_err(err)?;
-        let _ = webhook::clear(&vault, &id);
-        gw.forget(&id);
+        let removed = vault.remove_bot(&id).map_err(err)?;
+        if let Err(e) = webhook::forget(&vault, &id, &removed) {
+            tracing::warn!("couldn't delete {id}'s webhook key: {e}");
+        }
+        if let Err(e) = gw.forget(&id, &removed) {
+            tracing::warn!("couldn't delete {id}'s stored token ({e}); it is revoked by its binding anyway");
+        }
         core.emit("provider_connected", json!({"id": id}));
         Ok::<(), String>(())
     })

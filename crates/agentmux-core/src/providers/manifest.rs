@@ -197,6 +197,10 @@ impl Provider for ManifestProvider {
         json_remove_server(&expand(m.path.as_deref().unwrap_or("")), m.key.as_deref().unwrap_or(""))?;
         Ok(format!("Removed 'agentmux' from {}", m.path.as_deref().unwrap_or("")))
     }
+    /// Only with `read_only_args`: without them a read-only wake is just the ordinary command.
+    fn enforces_read_only(&self) -> bool {
+        self.0.wake.as_ref().is_some_and(|w| !w.read_only_args.is_empty())
+    }
     fn wake(&self, r: &WakeRequest) -> Option<WakeSpec> {
         let w = self.0.wake.as_ref()?;
         let bin = find_bin(&w.binary)?;

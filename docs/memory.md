@@ -44,7 +44,9 @@ AgentMux finds the thread (search), brings its summary up to date, and hands ove
 
 ## Routing a topic to a thread
 
-Questions carry a `topic`. In order:
+A question that carries a valid **thread handle** (`thread: wsh_…`, see [Grok bots](./grok.md#thread-handles-follow-ups-land-in-the-same-thread)) skips routing entirely and goes to that thread.
+
+Otherwise questions carry a `topic`. In order:
 
 1. **Exact:** a thread with that name or topic ("the release plan" = "Release plan").
 2. **Candidates:** threads scored by name, summary and (with embeddings) meaning.

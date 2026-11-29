@@ -1,5 +1,5 @@
 use crate::config;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -71,16 +71,28 @@ const ENV_ALLOW: &[&str] = &[
     // shell profile would override it (and an app started from that shell would pass it on).
 ];
 
-/// Run the agent's CLI headlessly and return its final stdout as the reply.
+/// Run the agent's CLI headlessly and return its final stdout as the reply. `count` names a run
+/// counter (`Vault::bump`) incremented only once the process has actually started.
+///
+/// `restricted`: the run must not be able to edit (a question descending from a cloud bot, or an
+/// engine run, whose input may carry a bot's text). This is the one launch boundary every CLI run
+/// goes through, so it is enforced here: edits are off, and an adapter that can't enforce read-only
+/// with a CLI flag (a custom manifest without `read_only_args`) is never started.
 pub async fn run_wake(
     agent: &str,
     prompt: &str,
     workspace: &str,
     allow_edits: bool,
+    restricted: bool,
     extra_env: &[(String, String)],
+    count: Option<(&crate::vault::Vault, &str)>,
 ) -> Result<String> {
     let ticket = extra_env.iter().find(|(k, _)| k == "AGENTMUX_TICKET").map(|(_, v)| v.as_str()).unwrap_or("");
     let provider = crate::providers::get(agent).ok_or_else(|| anyhow!("unknown agent @{agent}"))?;
+    let allow_edits = allow_edits && !restricted;
+    if restricted && !provider.enforces_read_only() {
+        bail!("@{agent} can't be started for this: the run must be read-only, and @{agent}'s adapter has no read_only_args to enforce that. Add read_only_args to its manifest.");
+    }
     let spec = provider
         .wake(&crate::providers::WakeRequest { prompt, workspace, allow_edits, ticket })
         .ok_or_else(|| anyhow!("no CLI found to wake @{agent}"))?;
@@ -103,6 +115,9 @@ pub async fn run_wake(
         cmd.env(k, v);
     }
     let child = cmd.spawn().map_err(|e| anyhow!("failed to start {}: {e}", bin.display()))?;
+    if let Some((vault, name)) = count {
+        vault.bump(name);
+    }
     let out = tokio::time::timeout(Duration::from_secs(config::wake_timeout_secs()), child.wait_with_output())
         .await
         .map_err(|_| anyhow!("@{agent} did not answer within {}s", config::wake_timeout_secs()))??;

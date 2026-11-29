@@ -19,11 +19,14 @@ pub struct AskOpts {
     pub attachments: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CallerCtx {
     pub agent: String,
     pub cwd: String,
     pub hop: i64,
+    /// The ticket whose woken run is making this call (`AGENTMUX_TICKET`), if any. Questions it asks
+    /// inherit that ticket's read-only flag.
+    pub parent: Option<String>,
 }
 
 pub struct Core {
@@ -68,7 +71,12 @@ impl Core {
             crate::memory::clip(text, 300)
         );
         for m in members.iter().filter(|m| m.as_str() != actor && Some(m.as_str()) != partner) {
-            self.vault.add_notice(m, room, &line)?;
+            // Members come from message history, which a re-added bot shares with the removed one
+            // that had its id: a cloud bot hears only about threads its current registration is in.
+            if crate::providers::remote_access(m) && !self.vault.took_part(session, m)? {
+                continue;
+            }
+            self.vault.add_thread_notice(m, room, Some(session), &line)?;
         }
         Ok(())
     }
@@ -207,8 +215,11 @@ impl Core {
         if webhook && by != id {
             if let (Ok(rt), Ok((url, key))) = (tokio::runtime::Handle::try_current(), webhook::load(&self.vault, id)) {
                 let ctx = format!("agentmux_notice\nFor: @{id}\n\nYou were renamed in AgentMux: you are now \"{new}\" (address @{id} unchanged). Use this name from now on; no mux_reply is needed.\n");
+                let core = self.clone();
                 rt.spawn(async move {
-                    let _ = webhook::post(&url, &key, &ctx).await;
+                    if webhook::post(&url, &key, &ctx).await.is_ok() {
+                        core.vault.bump("bot_notice");
+                    }
                 });
             }
         }
@@ -240,9 +251,11 @@ impl Core {
             }
             let Ok((url, key)) = webhook::load(&self.vault, &m) else { continue };
             let ctx = format!("agentmux_notice\nFor: @{m}\n\n{text}\n\nThis is a notice, not a question: no mux_reply is needed.\n");
+            let core = self.clone();
             rt.spawn(async move {
-                if let Err(e) = webhook::post(&url, &key, &ctx).await {
-                    tracing::warn!("could not notify @{m}: {e}");
+                match webhook::post(&url, &key, &ctx).await {
+                    Ok(_) => core.vault.bump("bot_notice"),
+                    Err(e) => tracing::warn!("could not notify @{m}: {e}"),
                 }
             });
         }
@@ -446,7 +459,23 @@ impl Core {
             Some(s) => Some(self.vault.session_room(s)?.ok_or_else(|| anyhow!("unknown session '{s}'"))?),
             None => None,
         };
-        let (room, latest) = self.resolve_room(ctx, room_hint.or(session_room.as_deref()))?;
+        let remote = crate::providers::remote_access(&ctx.agent);
+        // A cloud bot continuing a named thread (thread handle) goes straight into that thread: it is
+        // not made a member of that product's room and its "current product" doesn't move there, so
+        // its later reads (mux_sessions, mux_brief) keep their usual scope.
+        let pinned = remote && session_room.is_some();
+        let (room, latest) = match (&session_room, pinned) {
+            (Some(r), true) => (r.clone(), String::new()),
+            _ => self.resolve_room(ctx, room_hint.or(session_room.as_deref()))?,
+        };
+        // Read-only when the question comes from a cloud bot, or descends from a ticket that is
+        // (a `then` handoff, or an agent woken for that ticket asking someone else).
+        // A parent that can't be read (unknown id, a read error) counts as read-only: never fail open.
+        let parent_ro = match ctx.parent.as_deref().filter(|p| !p.is_empty()) {
+            None => false,
+            Some(p) => !matches!(self.vault.ticket(p), Ok(Some(ref t)) if t["readOnly"] == false),
+        };
+        let read_only = remote || parent_ro;
         // The caller's chat, when its client tells us which one it is (Claude Code via its hook).
         let root = context::workspace_root(Path::new(&ctx.cwd));
         let thread = self.vault.active_thread(&ctx.agent, &root.to_string_lossy())?;
@@ -458,6 +487,18 @@ impl Core {
             _ if opts.topic.is_none() && !opts.new_session && bound.is_some() => bound.clone().unwrap(),
             _ => self.pick_session(&room, &latest, &ctx.agent, to, opts)?,
         };
+        // A cloud bot only ever continues a thread it took part in (this registration of it), however
+        // the thread was chosen: handle, topic routing, pair history. Joining one would make it a
+        // participant and open the thread's history to it.
+        if remote && self.vault.session_message_count(&sess)? > 0 && !self.vault.took_part(&sess, &ctx.agent)? {
+            bail!("thread_access_denied: @{} isn't part of that thread. Ask with new_session: true to start a separate conversation.", ctx.agent);
+        }
+        // Asking someone in a thread shows them its history (mux_search / mux_brief scope a cloud bot
+        // to threads it took part in). A question that descends from a bot can't bring another bot
+        // into an existing conversation it isn't part of; only you and your local agents share threads.
+        if read_only && crate::providers::remote_access(to) && self.vault.session_message_count(&sess)? > 0 && !self.vault.took_part(&sess, to)? {
+            bail!("thread_share_denied: @{to} isn't part of this thread, and a question that started with a cloud bot can't share a thread's history with another bot. Ask without `thread`/`session` (or with new_session: true) to start a separate conversation.");
+        }
         if let Some((key, _)) = &thread {
             self.vault.bind_thread(&ctx.agent, key, &sess)?;
         }
@@ -473,9 +514,9 @@ impl Core {
             }
         }
 
-        let ticket = self.vault.create_ticket(&sess, &room, &ctx.agent, to, question, hop, then.as_deref())?;
+        let ticket = self.vault.create_ticket(&sess, &room, &ctx.agent, to, question, hop, then.as_deref(), read_only)?;
         // The product this agent is on now (used when it asks from a non-project folder).
-        if self.vault.is_agent(&ctx.agent) {
+        if self.vault.is_agent(&ctx.agent) && !pinned {
             self.vault.set_setting(&format!("agent.{}.room", ctx.agent), &room)?;
         }
         let msg = self.vault.add_message(&sess, &room, &ctx.agent, Some(to), "a2a_request", question, None, Some(&ticket))?;
@@ -515,7 +556,17 @@ impl Core {
         let room = t["roomId"].as_str().unwrap_or("").to_string();
         let r = self.vault.room(&room).ok().flatten().unwrap_or(json!({}));
         let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
-        let allow = r["allowEdits"].as_bool().unwrap_or(false);
+        // A question that descends from a cloud bot (directly, through a `then` handoff, or asked by an
+        // agent woken for such a ticket) never wakes an agent with edit rights, even in a product room
+        // that allows edits (docs/grok.md: agents a bot wakes stay read-only).
+        let restricted = t["readOnly"] != false || crate::providers::remote_access(&from);
+        let allow = r["allowEdits"].as_bool().unwrap_or(false) && !restricted;
+        // A restricted ticket only wakes an agent whose CLI really runs read-only (a custom adapter
+        // needs `read_only_args`); a prompt asking it not to edit isn't enough.
+        if restricted && !crate::providers::get(&to).is_some_and(|p| p.enforces_read_only()) {
+            let _ = self.finish(&ticket_id, "failed", &format!("@{to} can't be woken for this question: it came from a cloud bot, so the agent must run read-only, and @{to}'s adapter has no read_only_args to enforce that. Add read_only_args to its manifest (or answer from its inbox)."), None);
+            return;
+        }
         let _ = self.vault.set_ticket_status(&ticket_id, "running");
         self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room}));
 
@@ -525,7 +576,7 @@ impl Core {
             ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
             ("AGENTMUX_AGENT".to_string(), to.clone()),
         ];
-        match wakers::run_wake(&to, &prompt, &ws, allow, &env).await {
+        match wakers::run_wake(&to, &prompt, &ws, allow, restricted, &env, Some((&self.vault, "worker_start"))).await {
             Ok(text) => {
                 let _ = self.finish(&ticket_id, "answered", &text, None);
             }
@@ -542,6 +593,11 @@ impl Core {
             t["from"].as_str().unwrap_or("").to_string(),
             t["roomId"].as_str().unwrap_or("").to_string(),
         );
+        // Work goes only to the bot registration it was addressed to, not a later bot with the same id.
+        if !self.vault.ticket_is_current(t, &to).unwrap_or(false) {
+            let _ = self.finish(ticket_id, "failed", &format!("@{to} was removed and re-added after this question was asked; ask again."), None);
+            return;
+        }
         let (url, key) = match webhook::load(&self.vault, &to) {
             Ok(c) => c,
             Err(e) => {
@@ -550,11 +606,27 @@ impl Core {
             }
         };
         let room = self.vault.room(&room_id).ok().flatten().unwrap_or(json!({}));
-        let diff = self.vault.context(&room_id, "diff").unwrap_or_default();
-        let notes = self.vault.context(&room_id, "notes").unwrap_or_default();
-        let ctx = webhook::build_context(t, &room, &diff, &notes);
+        // A question that descends from a cloud bot never carries the room's git diff or notes on to
+        // another bot (a thread handle may have put it in a product room).
+        let (diff, notes) = if t["readOnly"] == true {
+            (String::new(), String::new())
+        } else {
+            (self.vault.context(&room_id, "diff").unwrap_or_default(), self.vault.context(&room_id, "notes").unwrap_or_default())
+        };
+        let mut ctx = webhook::build_context(t, &room, &diff, &notes);
+        // No run without its handle: a bot told about a thread it can't name would follow up by guesswork.
+        if let Some(s) = t["sessionId"].as_str() {
+            match crate::handles::issue(&self.vault, s, &to) {
+                Ok(h) => ctx.push_str(&format!("\n{}", webhook::thread_line(&h, self.vault.can_ask(&to)))),
+                Err(e) => {
+                    let _ = self.finish(ticket_id, "failed", &format!("could not issue a thread handle for @{to}: {e}"), None);
+                    return;
+                }
+            }
+        }
         match webhook::post(&url, &key, &ctx).await {
             Ok(run) => {
+                self.vault.bump("bot_work");
                 let _ = self.vault.set_ticket_status(ticket_id, "running");
                 self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room_id, "run": run}));
                 // The webhook only starts a run, so give the routine time to call mux_reply.
@@ -617,9 +689,19 @@ impl Core {
         }
 
         if status == "answered" {
-            if let Some(next) = t["then"].as_str() {
+            // The handoff was authorized for the bot registered when the question was asked: a bot added
+            // later under the same name (the old one removed meanwhile) doesn't receive it.
+            let next = t["then"].as_str().filter(|n| {
+                let current = !crate::providers::remote_access(n) || self.vault.ticket_is_current(&t, n).unwrap_or(false);
+                if !current {
+                    tracing::warn!("handoff of {ticket_id} to @{n} dropped: @{n} was re-registered after the question was asked");
+                }
+                current
+            });
+            if let Some(next) = next {
                 let ws = self.vault.room(&room)?.and_then(|r| r["workspacePath"].as_str().map(String::from)).unwrap_or_default();
-                let ctx = CallerCtx { agent: to.clone(), cwd: ws, hop: t["hop"].as_i64().unwrap_or(1) };
+                // The handoff descends from this ticket, so it inherits its read-only flag.
+                let ctx = CallerCtx { agent: to.clone(), cwd: ws, hop: t["hop"].as_i64().unwrap_or(1), parent: Some(ticket_id.to_string()) };
                 let q = format!(
                     "@{from} asked @{to}: {}\n\n@{to} answered:\n{text}\n\nPlease review/continue from here.",
                     t["question"].as_str().unwrap_or("")
@@ -647,10 +729,30 @@ impl Core {
         }
         let what = if status == "answered" { "was answered" } else { "could not be answered" };
         let name = self.vault.agent_name(&to);
+        // Nothing is sent unless the ticket reads back, belongs to this registration of the bot (not a
+        // removed bot that had its id), and its handle can be issued. Otherwise it stays undelivered.
+        let t = match self.vault.ticket(&tid) {
+            Ok(Some(t)) => t,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("not waking @{from} with the answer to {tid}: {e}");
+                return;
+            }
+        };
+        if !self.vault.ticket_is_current(&t, &from).unwrap_or(false) {
+            return;
+        }
+        let thread = match crate::handles::issue(&self.vault, t["sessionId"].as_str().unwrap_or(""), &from) {
+            Ok(h) => webhook::thread_line(&h, self.vault.can_ask(&from)),
+            Err(e) => {
+                tracing::warn!("not waking @{from} with the answer to {tid}: no thread handle: {e}");
+                return;
+            }
+        };
         let ctx = format!(
             "agentmux_answer\nFor: @{from}\nTicket: {tid}\n\nYour question {tid} to @{to} ({name}) {what}:\n\n{text}\n\n\
              Carry on with what you asked it for: if someone is waiting on this (your user, or an agent you're working with), pass it on now \
-             with mux_ask_peer or mux_post in the same thread. If nothing more is needed, do nothing. No mux_reply is needed for this message.\n"
+             with mux_ask_peer or mux_post in the same thread. If nothing more is needed, do nothing. No mux_reply is needed for this message.\n{thread}\n"
         );
         rt.spawn(async move {
             // Give a caller still waiting in the same run (mux_ask_peer / mux_get_reply) a moment to collect it.
@@ -659,7 +761,10 @@ impl Core {
                 return;
             }
             match webhook::post(&url, &key, &ctx).await {
-                Ok(_) => tracing::info!("woke @{from} with the answer to {tid}"),
+                Ok(_) => {
+                    core.vault.bump("bot_notify");
+                    tracing::info!("woke @{from} with the answer to {tid}")
+                }
                 Err(e) => tracing::warn!("could not wake @{from} with the answer to {tid}: {e}"),
             }
         });
@@ -700,6 +805,16 @@ impl Core {
         n
     }
 
+    /// The asker has this ticket's final answer now: don't wake it later with the same answer.
+    pub fn mark_delivered(&self, t: &Value) -> Result<()> {
+        if !matches!(t["status"].as_str(), Some("pending") | Some("running")) {
+            if let Some(id) = t["id"].as_str() {
+                self.vault.set_setting(&format!("ticket.{id}.delivered"), "1")?;
+            }
+        }
+        Ok(())
+    }
+
     /// Wait up to `wait_s` for a ticket to leave pending/running; returns its final or current state.
     pub async fn wait_ticket(&self, ticket_id: &str, wait_s: u64) -> Result<Value> {
         let n = self.notifier(ticket_id);
@@ -707,8 +822,7 @@ impl Core {
         loop {
             let t = self.vault.ticket(ticket_id)?.ok_or_else(|| anyhow!("unknown ticket {ticket_id}"))?;
             if !matches!(t["status"].as_str(), Some("pending") | Some("running")) {
-                // The asker has it now: no need to wake it later with the same answer.
-                let _ = self.vault.set_setting(&format!("ticket.{ticket_id}.delivered"), "1");
+                // The caller marks it delivered (`mark_delivered`) once its response is built.
                 return Ok(t);
             }
             let rem = deadline.saturating_duration_since(Instant::now());

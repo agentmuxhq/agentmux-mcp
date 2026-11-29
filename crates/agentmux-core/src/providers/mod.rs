@@ -69,6 +69,12 @@ pub trait Provider: Send + Sync {
     fn wake(&self, _req: &WakeRequest) -> Option<WakeSpec> {
         None
     }
+    /// Does a wake with `allow_edits: false` actually stop it editing (a CLI flag, not just the
+    /// prompt)? The built-in adapters all pass a plan / read-only / ask mode. A custom manifest
+    /// does only when it declares `read_only_args`.
+    fn enforces_read_only(&self) -> bool {
+        true
+    }
     /// Provider-specific switches, e.g. `("hook", true)`. Returns a status line.
     fn set_option(&self, name: &str, _on: bool) -> Result<String> {
         bail!("{} has no option '{name}'", self.info().name)
