@@ -302,7 +302,12 @@ export interface Gateway {
   verified: boolean;
   autostart: boolean;
   installed: Record<TunnelProvider, boolean>;
-  state: "stopped" | "starting" | "running" | "error";
+  state: "stopped" | "starting" | "running" | "error" | "needs_reauth";
+  /** When state is needs_reauth, what fixes it: sign in to Cloudflare again, paste a fresh
+   * dashboard token, or a new ngrok authtoken. */
+  reauth?: "cloudflare-login" | "cloudflare-token" | "ngrok-authtoken" | null;
+  /** cloudflared warned it's outdated. */
+  cloudflaredUpdate?: { current: string; latest: string; via: string } | null;
   url: string | null;
   mcpUrl: string | null;
   error: string | null;
@@ -457,6 +462,11 @@ export const api = {
       ngrokDomain: ngrokDomain ?? null,
     }),
   cfLogin: () => call<Gateway>("tunnel_cf_login"),
+  /** Credentials refused: sign in / refresh them (or store a new ngrok authtoken), same URL. */
+  tunnelReauth: (authtoken?: string) =>
+    call<Gateway>("tunnel_reauth", { authtoken: authtoken ?? null }),
+  /** cloudflared is outdated: upgrade it (brew or `cloudflared update`). */
+  upgradeCloudflared: () => call<Gateway>("tunnel_upgrade_cloudflared"),
   cfCreate: (hostname: string) =>
     call<Gateway>("tunnel_cf_create", { hostname }),
   cfToken: (token: string, hostname: string) =>

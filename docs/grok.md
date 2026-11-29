@@ -39,6 +39,12 @@ Paste the URL (`https://<host>/mcp`) and token into Grok as a custom MCP connect
 
 **If a permanent tunnel's settings ever disappear,** AgentMux won't quietly start a temporary URL in its place, because that would leave Grok's connector pointing at nothing. It keeps the last working config, shows **Your permanent tunnel was cleared** in Public access and the menu bar, and **Restore** (or `agentmux tunnel restore`) puts it back. Every change to tunnel settings is logged with the process that made it in `~/.agentmux/logs/settings.log`. Tunnels are off by default, stop when you quit from the menu bar, and can autostart if you choose.
 
+**If Cloudflare (or ngrok) stops accepting the tunnel's credentials** (for example `Unauthorized: Invalid tunnel secret`, an expired Cloudflare login, an invalid ngrok authtoken), AgentMux notices at once instead of waiting out the 45-second start timeout. Public access shows **needs sign-in** with what happened, and the fix:
+
+- **Reconnect Cloudflare** (the button in Public access, the menu bar, or `agentmux tunnel reauth`): AgentMux fetches fresh credentials for the *same* tunnel (`cloudflared tunnel token --cred-file`), so the tunnel id, its DNS record, your domain and your Grok connectors all stay the same. Only if your Cloudflare login itself no longer works does it open Cloudflare's sign-in in your browser first. Old credential and login files are kept as `*.agentmux-<time>.bak` next to the originals, never deleted. The tunnel then starts again and the public check runs in the background.
+- **A tunnel set up with a dashboard token**: copy a fresh token from the Cloudflare dashboard (Zero Trust → Networks → Tunnels → your tunnel → install command) and paste it in Public access.
+- **ngrok**: paste a new authtoken (`agentmux tunnel reauth` asks for it); the reserved domain stays the same.
+
 ## What a bot's token allows
 
 Remote callers never get the full tool set. A token is checked in constant time, bound to one bot, and the request's `Host` must match the active tunnel. It unlocks:

@@ -387,6 +387,7 @@ export default function TunnelPanel({
       setTimeout(() => setCopied(null), 1500);
     });
 
+  const [newNgrokToken, setNewNgrokToken] = useState("");
   const run = async (fn: () => Promise<Gateway>) => {
     setBusy(true);
     setErr(null);
@@ -420,7 +421,7 @@ export default function TunnelPanel({
       ? "green"
       : gw.state === "error"
         ? "red"
-        : gw.state === "starting"
+        : gw.state === "starting" || gw.state === "needs_reauth"
           ? "amber"
           : "zinc";
 
@@ -542,6 +543,87 @@ export default function TunnelPanel({
           </span>
         )}
       </div>
+
+      {gw.cloudflaredUpdate && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-sky-400/30 bg-sky-500/10 p-2.5 text-[11.5px] text-sky-200">
+          <span className="min-w-0 flex-1">
+            cloudflared {gw.cloudflaredUpdate.current} is outdated
+            {gw.cloudflaredUpdate.latest
+              ? ` (${gw.cloudflaredUpdate.latest} is out)`
+              : ""}
+            . Upgrading uses <span className="font-mono">{gw.cloudflaredUpdate.via}</span>
+            ; a running tunnel restarts on the new version.
+          </span>
+          <button
+            className={btnPrimary}
+            disabled={busy}
+            onClick={() => run(() => api.upgradeCloudflared())}
+          >
+            {busy ? "Upgrading…" : "Upgrade cloudflared"}
+          </button>
+        </div>
+      )}
+
+      {gw.state === "needs_reauth" && (
+        <div className="space-y-2 rounded-md border border-amber-400/30 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-200">
+          <div>
+            <b>
+              {gw.reauth === "ngrok-authtoken"
+                ? "ngrok rejected the authtoken."
+                : "Cloudflare no longer accepts this tunnel's credentials."}
+            </b>{" "}
+            {gw.reauth === "cloudflare-login" &&
+              "Reconnect to fix it: AgentMux refreshes the tunnel's credentials, and opens Cloudflare's sign-in in your browser if your login expired. "}
+            {gw.reauth === "cloudflare-token" &&
+              "This tunnel uses a token from the Cloudflare dashboard: copy a fresh one there (Zero Trust → Networks → Tunnels → your tunnel → install command) and paste it below under the token option. "}
+            Your domain
+            {gw.cfHostname || gw.ngrokDomain ? (
+              <>
+                {" "}
+                (
+                <span className="font-mono">
+                  {gw.cfHostname ?? gw.ngrokDomain}
+                </span>
+                )
+              </>
+            ) : null}{" "}
+            and your Grok connectors stay the same.
+          </div>
+          {gw.reauth === "cloudflare-login" && (
+            <button
+              className={btnPrimary}
+              disabled={busy}
+              onClick={() => run(() => api.tunnelReauth())}
+            >
+              {busy ? "Reconnecting…" : "Reconnect Cloudflare"}
+            </button>
+          )}
+          {gw.reauth === "ngrok-authtoken" && (
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                className="min-w-0 flex-1 rounded-md border border-white/10 bg-black/30 px-2 py-1 font-mono"
+                placeholder="new ngrok authtoken"
+                value={newNgrokToken}
+                onChange={(e) => setNewNgrokToken(e.target.value)}
+              />
+              <button
+                className={btnPrimary}
+                disabled={busy || !newNgrokToken.trim()}
+                onClick={() =>
+                  run(async () => {
+                    const g = await api.tunnelReauth(newNgrokToken.trim());
+                    setNewNgrokToken("");
+                    return g;
+                  })
+                }
+              >
+                Update ngrok authtoken
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {gw.lostPermanent && (
         <div className="space-y-2 rounded-md border border-amber-400/30 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-200">

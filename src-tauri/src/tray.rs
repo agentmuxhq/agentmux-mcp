@@ -64,6 +64,7 @@ fn entries(app: &AppHandle) -> Vec<E> {
         "running" => "online",
         "starting" => "starting…",
         "error" => "error",
+        "needs_reauth" => "needs sign-in",
         _ => "off",
     };
     let host = gw["url"].as_str().map(|u| u.trim_start_matches("https://").to_string()).or_else(|| gw["cfHostname"].as_str().map(String::from)).or_else(|| gw["ngrokDomain"].as_str().map(String::from));
@@ -76,6 +77,14 @@ fn entries(app: &AppHandle) -> Vec<E> {
     if let Some(e) = gw["error"].as_str() {
         pa.push(info(format!("Error: {}", e.chars().take(60).collect::<String>())));
     }
+    // Credentials refused: one click to sign in again (Cloudflare), or the settings (ngrok / dashboard token).
+    if state == "needs_reauth" {
+        if gw["reauth"] == "cloudflare-login" {
+            pa.push(item("tunnel_reauth", "Reconnect Cloudflare…"));
+        } else {
+            pa.push(item("settings_access", if gw["reauth"] == "ngrok-authtoken" { "Update ngrok authtoken…" } else { "Paste a fresh Cloudflare token…" }));
+        }
+    }
     let lost = gw["lostPermanent"].as_str().map(String::from);
     if let Some(h) = &lost {
         pa.push(info(format!("⚠ Permanent tunnel {h} was cleared")));
@@ -85,7 +94,7 @@ fn entries(app: &AppHandle) -> Vec<E> {
     pa.push(E::Item { id: "copy_mcp", text: "Copy MCP URL".into(), enabled: gw["mcpUrl"].is_string(), acc: None });
     pa.push(E::Item { id: "tunnel_toggle", text: if live { "Stop tunnel" } else { "Start tunnel" }.into(), enabled: on, acc: None });
     pa.push(item("settings_access", "Tunnel settings…"));
-    let label = if lost.is_some() { "needs attention" } else { label };
+    let label = if lost.is_some() || state == "needs_reauth" { "needs attention" } else { label };
     v.push(E::Sub { text: format!("Public access · {label}"), items: pa });
 
     // Providers.
@@ -195,6 +204,16 @@ pub fn on_event(app: &AppHandle, id: &str) {
                     let _ = tunnel_cmd(&st, "tunnel.stop").await;
                 } else if let Err(e) = tunnel_cmd(&st, "tunnel.start").await {
                     let _ = app2.emit("ui://error", json!(e.to_string()));
+                    open_settings(&app2, "access");
+                }
+                refresh(&app2);
+            });
+        }
+        "tunnel_reauth" => {
+            tauri::async_runtime::spawn(async move {
+                let st = app2.state::<AppState>();
+                if let Err(e) = tunnel_cmd(&st, "tunnel.reauth").await {
+                    let _ = app2.emit("ui://error", json!(e));
                     open_settings(&app2, "access");
                 }
                 refresh(&app2);

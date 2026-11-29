@@ -71,6 +71,9 @@ enum Phase {
     Starting,
     Running,
     Failed,
+    /// The provider refused our credentials (Cloudflare "Unauthorized: Invalid tunnel secret", an
+    /// expired login certificate, an invalid ngrok authtoken): waiting won't help, `reauth` will.
+    NeedsReauth,
 }
 
 impl Phase {
@@ -80,6 +83,7 @@ impl Phase {
             Phase::Starting => "starting",
             Phase::Running => "running",
             Phase::Failed => "error",
+            Phase::NeedsReauth => "needs_reauth",
         }
     }
 }
@@ -93,6 +97,8 @@ struct TunnelState {
     done: Option<oneshot::Receiver<()>>,
     /// Bumped on every start/stop so a stale supervisor can't overwrite newer state.
     epoch: u64,
+    /// Set when the provider refused our credentials while starting: the message to show.
+    reauth: Option<String>,
 }
 
 struct Limiter {
@@ -118,7 +124,7 @@ impl Gateway {
         let g = Arc::new(Self {
             core,
             tokens: Mutex::new(HashMap::new()),
-            tunnel: Mutex::new(TunnelState { phase: Phase::Stopped, url: None, error: None, last_log: None, kill: None, done: None, epoch: 0 }),
+            tunnel: Mutex::new(TunnelState { phase: Phase::Stopped, url: None, error: None, last_log: None, kill: None, done: None, epoch: 0, reauth: None }),
             http: Mutex::new(None),
             http_task: Mutex::new(None),
             limiter: Mutex::new(Limiter { window: Instant::now(), total: 0, bad: 0 }),
@@ -394,6 +400,9 @@ impl Gateway {
         let bin = wakers::find_bin("cloudflared").ok_or_else(|| anyhow!("cloudflared is not installed. Install it with: brew install cloudflared"))?;
         let out = Command::new(bin).args(args).env("PATH", wakers::spawn_path()).stdin(std::process::Stdio::null()).output().await?;
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        for l in text.lines() {
+            note_outdated(l);
+        }
         if !out.status.success() {
             let tail: String = text.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             bail!("cloudflared {} failed: {}", args.first().copied().unwrap_or(""), tail.trim());
@@ -674,6 +683,10 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
             },
             "paused": self.paused(),
             "state": t.phase.as_str(),
+            // What fixes a needs_reauth: a Cloudflare login, a fresh dashboard token, or a new ngrok authtoken.
+            "reauth": (t.phase == Phase::NeedsReauth).then(|| self.reauth_kind()),
+            // cloudflared said it's outdated: {current, latest, via: "brew" | "cloudflared update"}.
+            "cloudflaredUpdate": OUTDATED.lock().unwrap().clone().map(|(c, l)| json!({"current": c, "latest": l, "via": cloudflared_upgrade_via().0})),
             "url": t.url,
             "mcpUrl": mcp_url,
             "error": t.error,
@@ -767,6 +780,7 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
             t.phase = Phase::Starting;
             t.url = None;
             t.error = None;
+            t.reauth = None;
             t.last_log = None;
             t.kill = Some(kill.clone());
             t.done = Some(done_rx);
@@ -906,6 +920,7 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
             t.phase = Phase::Stopped;
             t.url = None;
             t.error = None;
+            t.reauth = None;
             (t.kill.take(), t.done.take())
         };
         if let Some(k) = kill {
@@ -928,7 +943,10 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
             t.url = None;
             t.kill = None;
             t.done = None;
-            if died || t.error.is_some() {
+            if let Some(msg) = t.reauth.clone() {
+                t.phase = Phase::NeedsReauth;
+                t.error = Some(msg);
+            } else if died || t.error.is_some() {
                 let why = t.error.clone().or_else(|| t.last_log.clone()).unwrap_or_else(|| "the tunnel process exited".into());
                 t.phase = if had_url { Phase::Stopped } else { Phase::Failed };
                 t.error = Some(why);
@@ -944,6 +962,7 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
             let mut lines = BufReader::new(r).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let mut changed = false;
+                let mut stop_now = None;
                 {
                     let mut t = self.tunnel.lock().unwrap();
                     if t.epoch != epoch {
@@ -951,6 +970,16 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
                     }
                     if let Some(msg) = notable_error(&provider, &line) {
                         t.last_log = Some(msg);
+                    }
+                    if provider == "cloudflared" {
+                        note_outdated(&line);
+                    }
+                    // Credentials refused: stop now (retrying won't help) and say how to fix it.
+                    if t.url.is_none() && t.reauth.is_none() && auth_failure(&provider, &line) {
+                        let msg = self.reauth_message(&provider, &line);
+                        t.reauth = Some(msg.clone());
+                        t.error = Some(msg);
+                        stop_now = t.kill.clone();
                     }
                     if t.url.is_none() {
                         let hit = match &known {
@@ -965,11 +994,182 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
                         }
                     }
                 }
+                if let Some(k) = stop_now {
+                    k.notify_one();
+                }
                 if changed {
                     self.emit();
                 }
             }
         });
+    }
+
+    /// What fixes a refused login, for the app's button: `cloudflare-login` (Reconnect Cloudflare),
+    /// `cloudflare-token` (paste a fresh dashboard token) or `ngrok-authtoken`.
+    fn reauth_kind(&self) -> &'static str {
+        if self.provider() == "ngrok" {
+            "ngrok-authtoken"
+        } else if self.cf_mode() == "token" {
+            "cloudflare-token"
+        } else {
+            "cloudflare-login"
+        }
+    }
+
+    fn reauth_message(&self, provider: &str, line: &str) -> String {
+        let said: String = line.trim().chars().take(200).collect();
+        if provider == "ngrok" {
+            let domain = self.ngrok_domain().map(|d| format!(" Your domain ({d}) and Grok connectors stay the same.")).unwrap_or_default();
+            return format!("ngrok rejected the authtoken ({said}). Update the ngrok authtoken to reconnect.{domain}");
+        }
+        let host = self.setting("tunnel.cf_hostname").map(|h| format!("your domain ({h})")).unwrap_or_else(|| "your domain".into());
+        let fix = if self.cf_mode() == "token" {
+            "Copy a fresh tunnel token from the Cloudflare dashboard and paste it in Public access"
+        } else {
+            "Reconnect Cloudflare (Public access, or `agentmux tunnel reauth`) to fix it"
+        };
+        format!("Cloudflare no longer accepts this tunnel's credentials ({said}). {fix}; {host} and your Grok connectors stay the same.")
+    }
+
+    /// Fix a refused login without changing the public URL. Cloudflare (named tunnel): refresh the
+    /// tunnel's credentials file for the same tunnel id (`cloudflared tunnel token --cred-file`; DNS
+    /// route untouched), logging in again in the browser first only if the stored login no longer
+    /// works; old files are kept as backups. ngrok: store the new authtoken. Then start the tunnel
+    /// and wait until it is connected (the public check runs in the background). Returns the URL.
+    /// Upgrade cloudflared (it warned it's outdated): `brew upgrade cloudflared` for a Homebrew
+    /// install, else `cloudflared update`. A running tunnel is restarted on the new version.
+    /// Returns the version now installed.
+    pub async fn upgrade_cloudflared(self: &Arc<Self>) -> Result<String> {
+        let (via, mut cmd) = cloudflared_upgrade_via();
+        let was_running = self.tunnel.lock().unwrap().phase == Phase::Running;
+        if was_running {
+            self.stop().await;
+        }
+        let prog = cmd.remove(0);
+        let out = Command::new(&prog).args(&cmd).env("PATH", wakers::spawn_path()).stdin(std::process::Stdio::null()).output().await
+            .map_err(|e| anyhow!("couldn't run {via}: {e}"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // `cloudflared update` exits 11 after a successful update.
+        if !out.status.success() && out.status.code() != Some(11) {
+            let tail: String = text.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            if was_running {
+                let _ = self.start().await;
+            }
+            bail!("{via} failed: {}", tail.trim());
+        }
+        let version = Self::cloudflared(&["--version"]).await.map(|(o, _)| o.trim().to_string()).unwrap_or_default();
+        *OUTDATED.lock().unwrap() = None;
+        if was_running {
+            self.start().await?;
+        }
+        self.emit();
+        Ok(version)
+    }
+
+    pub async fn reauth(self: &Arc<Self>, ngrok_authtoken: Option<&str>) -> Result<String> {
+        let r = self.reauth_inner(ngrok_authtoken).await;
+        if let Err(e) = &r {
+            // Still needs reconnecting: keep the button, with what went wrong.
+            let mut t = self.tunnel.lock().unwrap();
+            if t.phase != Phase::Running {
+                t.phase = Phase::NeedsReauth;
+                t.error = Some(e.to_string());
+            }
+            drop(t);
+            self.emit();
+        }
+        r
+    }
+
+    async fn reauth_inner(self: &Arc<Self>, ngrok_authtoken: Option<&str>) -> Result<String> {
+        self.stop().await;
+        let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+        if self.provider() == "ngrok" {
+            let t = ngrok_authtoken.map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| {
+                anyhow!("paste a new ngrok authtoken (dashboard.ngrok.com → Your Authtoken) to reconnect")
+            })?;
+            self.ngrok_setup(Some(t), None)?;
+        } else {
+            match self.cf_mode().as_str() {
+                "named" => {
+                    let id = self.setting("tunnel.cf_tunnel").ok_or_else(|| anyhow!("no Cloudflare tunnel is configured; set it up in Public access"))?;
+                    let cert = Self::cf_cert();
+                    let cred = cert.with_file_name(format!("{id}.json"));
+                    if cred.exists() {
+                        std::fs::copy(&cred, cred.with_file_name(format!("{id}.json.agentmux-{stamp}.bak")))?;
+                    }
+                    // `tunnel token --cred-file` refuses to overwrite a file, so the fresh credentials
+                    // go to a new file that then replaces the old one in a single rename.
+                    let fresh = cred.with_file_name(format!("{id}.json.agentmux-new-{stamp}"));
+                    let fresh_s = fresh.to_string_lossy().to_string();
+                    let args = ["tunnel", "token", "--cred-file", fresh_s.as_str(), id.as_str()];
+                    let refresh = || async {
+                        let _ = std::fs::remove_file(&fresh);
+                        let r = Self::cloudflared(&args).await;
+                        if r.is_ok() {
+                            std::fs::rename(&fresh, &cred)?;
+                        } else {
+                            let _ = std::fs::remove_file(&fresh);
+                        }
+                        r.map(|_| ())
+                    };
+                    let first = if cert.exists() { refresh().await } else { Err(anyhow!("no Cloudflare login on this Mac")) };
+                    if let Err(e) = first {
+                        // Only a login problem sends you to the browser; anything else is reported as is.
+                        let login_problem = !cert.exists() || auth_failure("cloudflared", &e.to_string()) || {
+                            let m = e.to_string().to_lowercase();
+                            m.contains("login") || m.contains("origin cert") || m.contains("cert.pem") || m.contains("unauthorized") || m.contains("authentication")
+                        };
+                        if !login_problem {
+                            bail!("Cloudflare wouldn't give this tunnel new credentials: {e}");
+                        }
+                        // The stored login is missing or no longer accepted: log in again in the
+                        // browser (the old login file is kept as a backup), then refresh.
+                        let old_cert = cert.with_file_name(format!("cert.pem.agentmux-{stamp}.bak"));
+                        if cert.exists() {
+                            std::fs::rename(&cert, &old_cert)?;
+                        }
+                        if let Err(le) = self.cf_login().await {
+                            // Abandoned or failed login: put the previous login file back.
+                            if !cert.exists() && old_cert.exists() {
+                                let _ = std::fs::rename(&old_cert, &cert);
+                            }
+                            return Err(le);
+                        }
+                        refresh().await.map_err(|e| anyhow!("logged in again, but Cloudflare wouldn't give this tunnel new credentials ({e}). Is it the same Cloudflare account the tunnel was created in?"))?;
+                    }
+                }
+                "token" => bail!(
+                    "this tunnel uses a token from the Cloudflare dashboard: copy a fresh one there (Zero Trust → Networks → Tunnels → your tunnel → install command) and paste it in Public access"
+                ),
+                _ => {} // temporary tunnels have no credentials to refresh
+            }
+        }
+        self.start().await?;
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT + Duration::from_secs(5);
+        loop {
+            let (phase, url, error) = {
+                let t = self.tunnel.lock().unwrap();
+                (t.phase, t.url.clone(), t.error.clone())
+            };
+            match phase {
+                Phase::Running => {
+                    // The public check (DNS + /healthz over the internet) runs in the background;
+                    // `AGENTMUX_NO_TUNNEL_VERIFY` skips it (offline machines, tests).
+                    if std::env::var_os("AGENTMUX_NO_TUNNEL_VERIFY").is_none() {
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = me.verify().await {
+                                tracing::warn!("tunnel reconnected, but the public check hasn't passed yet: {e}");
+                            }
+                        });
+                    }
+                    return Ok(url.unwrap_or_default());
+                }
+                Phase::Starting if tokio::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(200)).await,
+                _ => bail!("{}", error.unwrap_or_else(|| "the tunnel didn't come back up".into())),
+            }
+        }
     }
 
     // ───────── HTTP ─────────
@@ -1264,6 +1464,19 @@ pub fn find_public_url(provider: &str, line: &str) -> Option<String> {
     (url.ends_with(".trycloudflare.com") && url != "https://api.trycloudflare.com").then(|| url.to_string())
 }
 
+/// Does this log line mean the provider refused our credentials (so retrying won't help)?
+pub fn auth_failure(provider: &str, line: &str) -> bool {
+    let l = line.to_lowercase();
+    if provider == "ngrok" {
+        return ["err_ngrok_105", "err_ngrok_107", "err_ngrok_4018", "authtoken you specified", "authentication failed", "invalid authtoken"].iter().any(|p| l.contains(p));
+    }
+    l.contains("unauthorized")
+        || l.contains("invalid tunnel secret")
+        || (l.contains("cert.pem") && (l.contains("not found") || l.contains("no such file") || l.contains("expired") || l.contains("cannot determine")))
+        || l.contains("cannot determine default origin certificate")
+        || (l.contains("credentials") && (l.contains("unmarshal") || l.contains("invalid") || l.contains("no such file") || l.contains("not found") || l.contains("couldn't read")))
+}
+
 /// A line worth showing the user if the tunnel fails to come up.
 fn notable_error(provider: &str, line: &str) -> Option<String> {
     if provider == "ngrok" {
@@ -1297,4 +1510,30 @@ pub fn port_holder() -> Option<PortHolder> {
     let path = String::from_utf8_lossy(&ps.stdout).trim().to_string();
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     Some(PortHolder { pid, is_self: pid == std::process::id(), agentmux: matches!(name.as_str(), "agentmux" | "agentmux-app" | "agentmux-cli"), path })
+}
+
+/// The latest "your cloudflared is outdated" warning seen: (current, latest).
+static OUTDATED: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// Note cloudflared's "Your version X is outdated. We recommend upgrading it to Y" warning.
+pub fn note_outdated(line: &str) {
+    if let (Some(a), Some(b)) = (line.find("Your version "), line.find(" is outdated")) {
+        let current = line[a + "Your version ".len()..b].trim().to_string();
+        let latest = line.find("upgrading it to ").map(|i| line[i + "upgrading it to ".len()..].trim().trim_end_matches('.').to_string()).unwrap_or_default();
+        if !current.is_empty() {
+            *OUTDATED.lock().unwrap() = Some((current, latest));
+        }
+    }
+}
+
+/// How this Mac's cloudflared is upgraded: (description, command). A Homebrew install (its real path
+/// is in a Cellar) with `brew upgrade cloudflared`; anything else with `cloudflared update`.
+fn cloudflared_upgrade_via() -> (&'static str, Vec<String>) {
+    let bin = wakers::find_bin("cloudflared");
+    let real = bin.as_ref().and_then(|b| std::fs::canonicalize(b).ok());
+    let brew = wakers::find_bin("brew").or_else(|| ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().map(std::path::PathBuf::from).find(|p| p.is_file()));
+    match (real.filter(|r| r.to_string_lossy().contains("/Cellar/")), brew) {
+        (Some(_), Some(brew)) => ("brew upgrade cloudflared", vec![brew.to_string_lossy().to_string(), "upgrade".into(), "cloudflared".into()]),
+        _ => ("cloudflared update", vec![bin.map(|b| b.to_string_lossy().to_string()).unwrap_or_else(|| "cloudflared".into()), "update".into()]),
+    }
 }

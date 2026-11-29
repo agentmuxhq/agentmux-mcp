@@ -89,6 +89,9 @@ pub(crate) async fn tunnel_cmd(st: &AppState, cmd: &str) -> Result<Value, String
         "tunnel.verify" => return gw.verify().await.map(|m| json!(m)).map_err(err),
         "tunnel.restore" => return gw.restore_last_good().map(|h| json!(h)).map_err(err),
         "tunnel.dismiss_lost" => gw.dismiss_lost().map_err(err)?,
+        "tunnel.reauth" => {
+            gw.reauth(None).await.map_err(err)?;
+        }
         _ => {}
     }
     Ok(gw.status())
@@ -580,6 +583,36 @@ fn gateway_set_provider(state: State<'_, AppState>, provider: String, ngrok_doma
     Ok(tunnel_status(&state))
 }
 
+/// The provider refused the tunnel's credentials: log in again / refresh them (Cloudflare), or
+/// store a new authtoken (ngrok), keeping the same public URL; then start the tunnel.
+#[tauri::command]
+async fn tunnel_reauth(state: State<'_, AppState>, authtoken: Option<String>) -> Result<Value, String> {
+    if external(&state) {
+        let r = daemon::control_request_with("tunnel.reauth", json!({"authtoken": authtoken})).await.map_err(err)?;
+        *state.remote_tunnel.lock().unwrap() = Some(r.clone());
+        state.core.emit("tunnel", tunnel_status(&state));
+        return Ok(tunnel_status(&state));
+    }
+    state.gateway.reauth(authtoken.as_deref()).await.map_err(err)?;
+    Ok(tunnel_status(&state))
+}
+
+/// cloudflared said it's outdated: upgrade it (Homebrew or `cloudflared update`); a running tunnel
+/// restarts on the new version.
+#[tauri::command]
+async fn tunnel_upgrade_cloudflared(state: State<'_, AppState>) -> Result<Value, String> {
+    if external(&state) {
+        let r = daemon::control_request("tunnel.upgrade_cloudflared").await.map_err(err)?;
+        if let Some(st) = r.get("status") {
+            *state.remote_tunnel.lock().unwrap() = Some(st.clone());
+        }
+        state.core.emit("tunnel", tunnel_status(&state));
+        return Ok(tunnel_status(&state));
+    }
+    state.gateway.upgrade_cloudflared().await.map_err(err)?;
+    Ok(tunnel_status(&state))
+}
+
 #[tauri::command]
 async fn tunnel_cf_login(state: State<'_, AppState>) -> Result<Value, String> {
     state.gateway.cf_login().await.map_err(err)?;
@@ -1033,6 +1066,8 @@ pub fn run() {
             gateway_set_provider,
             gateway_reveal,
             tunnel_cf_login,
+            tunnel_reauth,
+            tunnel_upgrade_cloudflared,
             tunnel_cf_create,
             tunnel_cf_switch_domain,
             tunnel_verify,
