@@ -107,6 +107,12 @@ enum Cmd {
         action: String,
         args: Vec<String>,
     },
+    /// Deliver into agents' own conversations (resume): status | on | off [codex-desktop | claude-code | gemini-cli | agent-sessions | all]
+    Resume {
+        #[arg(default_value = "status")]
+        action: String,
+        target: Option<String>,
+    },
     /// Routing stats: how often AgentMux had to ask, and whether a decision model (Jeff) would help.
     Router {
         #[arg(default_value = "stats")]
@@ -172,6 +178,32 @@ async fn main() -> Result<()> {
         Cmd::Search { query } => search_cmd(&query.join(" ")).await,
         Cmd::Brief { query } => brief_cmd(&query.join(" ")).await,
         Cmd::Engine { action, args } => engine_cmd(&action, &args).await,
+        Cmd::Resume { action, target } => {
+            let v = agentmux_core::Vault::open()?;
+            let keys: &[&str] = match target.as_deref().unwrap_or("all") {
+                "codex-desktop" | "codex" | "chatgpt" => &["resume.codex_desktop"],
+                "claude-code" | "claude" => &["resume.claude_code"],
+                "gemini-cli" | "gemini" => &["resume.gemini_cli"],
+                "agent-sessions" => &["resume.agent_sessions"],
+                "all" => &["resume.enabled", "resume.codex_desktop", "resume.claude_code", "resume.gemini_cli", "resume.agent_sessions"],
+                t => bail!("unknown target '{t}' (codex-desktop, claude-code, gemini-cli, agent-sessions or all)"),
+            };
+            match action.as_str() {
+                "on" | "off" => {
+                    for k in keys {
+                        v.set_setting(k, &action)?;
+                    }
+                    println!("✓ {} {action}", keys.join(", "));
+                }
+                "status" => {}
+                _ => bail!("usage: agentmux resume status | on | off [codex-desktop | claude-code | all]"),
+            }
+            for k in ["resume.enabled", "resume.codex_desktop", "resume.claude_code", "resume.gemini_cli", "resume.agent_sessions"] {
+                let default = if matches!(k, "resume.claude_code" | "resume.gemini_cli") { "off" } else { "on" };
+                println!("{k:22} {}", v.setting(k)?.unwrap_or_else(|| format!("{default} (default)")));
+            }
+            Ok(())
+        }
         Cmd::Router { action } => {
             if action != "stats" {
                 bail!("usage: agentmux router stats");
@@ -288,7 +320,7 @@ async fn run(cmd: Vec<String>) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let root = context::workspace_root(Path::new(&cwd));
     let (branch, _) = context::capture_git(&root);
-    let (room, _) = core.vault.ensure_room(&root.to_string_lossy(), &branch)?;
+    let room = core.vault.ensure_room_only(&root.to_string_lossy(), &branch)?;
     core.vault.set_context(&room, "terminal", &body)?;
     let _ = core.vault.export_markdown(&room);
     eprintln!("[agentmux] published terminal output to room {room}");

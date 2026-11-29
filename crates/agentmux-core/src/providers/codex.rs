@@ -7,7 +7,12 @@ pub struct Codex;
 
 const BUNDLED: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
 
-fn binary() -> Option<PathBuf> {
+/// The Codex CLI: `AGENTMUX_CODEX_BIN` (tests, custom installs), else the one bundled with the
+/// ChatGPT app, else `codex` on PATH.
+pub fn binary() -> Option<PathBuf> {
+    if let Some(b) = std::env::var_os("AGENTMUX_CODEX_BIN").map(PathBuf::from).filter(|b| b.is_file()) {
+        return Some(b);
+    }
     let p = PathBuf::from(BUNDLED);
     if p.is_file() { Some(p) } else { find_bin("codex") }
 }

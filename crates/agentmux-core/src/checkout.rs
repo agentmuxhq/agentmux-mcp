@@ -1,0 +1,193 @@
+//! A git worktree per (thread, repository) for agent runs that may edit (milestone 4).
+//!
+//! A fresh agent allowed to edit never works in your checkout: it gets its own worktree under
+//! `<AgentMux home>/worktrees/`, on a branch `agentmux/<thread>` started from your HEAD, reused by
+//! later runs of the same thread. One run edits a worktree at a time (a lease). The worktree is
+//! kept afterwards, changes and all, for you to review and merge: AgentMux never deletes it.
+//!
+//! Hard rule, mechanically: the worker's git uses AgentMux's hooks (`core.hooksPath` through
+//! `GIT_CONFIG_*` in its environment), which refuse `commit` and `push`: you commit. A worker can
+//! still bypass git hooks with `--no-verify`; that limit is documented, not hidden.
+//!
+//! Project rules, mechanically: after an editing run, the project's own check runs
+//! (`<repo>/.agentmux/check`, taken from your checkout so the agent can't change it) in the worktree,
+//! with the changed files. A failure is attached to the answer and the run record.
+use crate::vault::Vault;
+use anyhow::{anyhow, bail, Result};
+use rusqlite::{params, OptionalExtension};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct Checkout {
+    pub path: PathBuf,
+    pub branch: String,
+    /// Extra environment for the worker (the commit/push guard).
+    pub env: Vec<(String, String)>,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    if !out.status.success() {
+        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The repository root of `dir`, if it is in one.
+fn repo_root(dir: &Path) -> Option<PathBuf> {
+    git(dir, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from)
+}
+
+/// The hooks every worker's git uses: commit and push are refused.
+fn guard_hooks() -> Result<PathBuf> {
+    let dir = crate::config::home().join("hooks").join("worker");
+    std::fs::create_dir_all(&dir)?;
+    for hook in ["pre-commit", "pre-push", "pre-merge-commit"] {
+        let p = dir.join(hook);
+        std::fs::write(&p, "#!/bin/sh\necho \"AgentMux: agent runs don't commit or push; the developer reviews the worktree and commits.\" >&2\nexit 1\n")?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(dir)
+}
+
+fn ensure_tables(v: &Vault) -> Result<()> {
+    v.conn().execute_batch(
+        "CREATE TABLE IF NOT EXISTS am_checkout(session_id TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, branch TEXT NOT NULL,
+           base_oid TEXT, created_at TEXT NOT NULL, PRIMARY KEY(session_id, repo));
+         CREATE TABLE IF NOT EXISTS am_lease(path TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, until TEXT NOT NULL);",
+    )?;
+    Ok(())
+}
+
+/// The worktree for `session` in the repository holding `workspace`, created on first use, and the
+/// lease on it for `ticket`. None when `workspace` isn't in a git repository (the run then works
+/// where it is). Fails if another run holds the lease.
+pub fn prepare(v: &Vault, session: &str, workspace: &str, ticket: &str, lease_secs: i64) -> Result<Option<Checkout>> {
+    let Some(repo) = repo_root(Path::new(workspace)) else { return Ok(None) };
+    ensure_tables(v)?;
+    let repo_s = repo.to_string_lossy().to_string();
+    let existing: Option<(String, String)> = v
+        .conn()
+        .query_row("SELECT path, branch FROM am_checkout WHERE session_id = ?1 AND repo = ?2", params![session, repo_s], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (path, branch) = match existing.filter(|(p, _)| Path::new(p).is_dir()) {
+        Some((p, b)) => (PathBuf::from(p), b),
+        None => {
+            let name = repo.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "repo".into());
+            let short = session.trim_start_matches("sess-");
+            let path = crate::config::home().join("worktrees").join(format!("{name}-{short}"));
+            let branch = format!("agentmux/{short}");
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let base = git(&repo, &["rev-parse", "HEAD"])?;
+            // The branch may survive a deleted worktree: reuse it rather than fail.
+            let has_branch = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
+            let p = path.to_string_lossy().to_string();
+            if has_branch {
+                git(&repo, &["worktree", "add", &p, &branch])?;
+            } else {
+                git(&repo, &["worktree", "add", "-b", &branch, &p, "HEAD"])?;
+            }
+            v.conn().execute(
+                "INSERT OR REPLACE INTO am_checkout(session_id, repo, path, branch, base_oid, created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![session, repo_s, p, branch, base, crate::vault::now()],
+            )?;
+            (path, branch)
+        }
+    };
+    // One writer at a time.
+    let p = path.to_string_lossy().to_string();
+    let now = crate::vault::now();
+    let until = (chrono::Utc::now() + chrono::Duration::seconds(lease_secs)).to_rfc3339();
+    let c = v.conn();
+    c.execute("DELETE FROM am_lease WHERE path = ?1 AND until < ?2", params![p, now])?;
+    if c.execute("INSERT OR IGNORE INTO am_lease(path, ticket_id, until) VALUES(?1,?2,?3)", params![p, ticket, until])? == 0 {
+        let holder: String = c.query_row("SELECT ticket_id FROM am_lease WHERE path = ?1", params![p], |r| r.get(0))?;
+        if holder != ticket {
+            bail!("another agent run ({holder}) is editing this thread's worktree; ask again when it has finished");
+        }
+    }
+    drop(c);
+    let hooks = guard_hooks()?;
+    let env = vec![
+        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        ("GIT_CONFIG_KEY_0".to_string(), "core.hooksPath".to_string()),
+        ("GIT_CONFIG_VALUE_0".to_string(), hooks.to_string_lossy().to_string()),
+    ];
+    Ok(Some(Checkout { path, branch, env }))
+}
+
+/// Release the lease and say what the run changed (`git status --porcelain` paths).
+pub fn finish(v: &Vault, co: &Checkout, ticket: &str) -> Vec<String> {
+    let _ = v.conn().execute("DELETE FROM am_lease WHERE path = ?1 AND ticket_id = ?2", params![co.path.to_string_lossy(), ticket]);
+    // `-z`: NUL-separated entries "XY path", untrimmed (a leading space is part of the status).
+    Command::new("git")
+        .arg("-C")
+        .arg(&co.path)
+        .args(["status", "--porcelain", "-z"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let mut files = vec![];
+            let mut entries = String::from_utf8_lossy(&o.stdout).split('\0').map(String::from).collect::<Vec<_>>().into_iter();
+            while let Some(e) = entries.next() {
+                if let Some(f) = e.get(3..).filter(|f| !f.is_empty()) {
+                    files.push(f.to_string());
+                }
+                // A rename or copy is followed by an entry with its old path.
+                if e.starts_with('R') || e.starts_with('C') {
+                    entries.next();
+                }
+            }
+            files
+        })
+        .unwrap_or_default()
+}
+
+/// The worktree a thread's edits are in, if it has one (for the brief and the app).
+pub fn for_session(v: &Vault, session: &str) -> Result<Option<(String, String)>> {
+    ensure_tables(v)?;
+    v.conn()
+        .query_row("SELECT path, branch FROM am_checkout WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(|e| anyhow!(e))
+}
+
+/// Run the project's check (`.agentmux/check` in the developer's checkout, not the worktree the agent
+/// could edit) in the worktree. `None` when the project has none. (passed, output clipped to 2 KB).
+pub fn project_check(co: &Checkout, files: &[String]) -> Option<(bool, String)> {
+    let repo = Command::new("git").arg("-C").arg(&co.path).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).output().ok()?;
+    let repo = PathBuf::from(String::from_utf8_lossy(&repo.stdout).trim()).parent()?.to_path_buf();
+    let script = repo.join(".agentmux/check");
+    if !script.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(&script);
+    cmd.current_dir(&co.path)
+        .env("AGENTMUX_WORKTREE", &co.path)
+        .env("AGENTMUX_BRANCH", &co.branch)
+        .env("AGENTMUX_FILES_CHANGED", files.join("\n"))
+        .stdin(std::process::Stdio::null());
+    let out = match run_with_timeout(cmd, std::time::Duration::from_secs(120)) {
+        Ok(o) => o,
+        Err(e) => return Some((false, format!("the project check couldn't run: {e}"))),
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Some((out.status.success(), crate::memory::clip(text.trim(), 2000)))
+}
+
+fn run_with_timeout(mut cmd: Command, limit: std::time::Duration) -> Result<std::process::Output> {
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let start = std::time::Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(child.wait_with_output()?);
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            bail!("timed out after {}s", limit.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

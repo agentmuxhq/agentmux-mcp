@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
-/// Who is calling: set once per connection from the shim's hello line.
-/// How a question chooses its session (see `Core::pick_session`).
+/// How a question chooses its session (see `Core::decide`).
 #[derive(Clone, Debug, Default)]
 pub struct AskOpts {
     /// What the conversation is about, e.g. "release plan". Same topic → same session.
@@ -17,8 +16,41 @@ pub struct AskOpts {
     pub new_session: bool,
     /// Attachments already stored (`media::save`), linked to the question's message.
     pub attachments: Vec<String>,
+    /// What led to the decision (router scores, the pending choice answered), for `am_decision`.
+    pub evidence: Option<Value>,
+    /// When handling of this request began, for the decision's `elapsed_ms`.
+    pub t0: Option<Instant>,
+    /// Check the message's intent on an existing thread (milestone 3): a status question is
+    /// answered from the record without a ticket; "status + do it again" gets both. Set for agents'
+    /// questions (MCP); the app's own messages always go to the agent.
+    pub intent_check: bool,
 }
 
+/// Where a question goes: the one decision every new question gets before anything is created.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    /// Continue this thread (`reason`: explicit, handle, choice, topic, bound-chat, pair, …).
+    Continue { session: String, reason: &'static str },
+    /// Start a new thread with this title. Only for an explicit request, a confirmed choice, the
+    /// human in the app, or a room with no thread to confuse it with.
+    StartNew { title: String, reason: &'static str },
+    /// Not clear: ask which thread (`options`, plus "new"). Nothing is created.
+    Ask { options: Vec<Value>, reason: &'static str, route_log_id: Option<i64>, suggest_new: bool },
+}
+
+/// What `Core::start_ticket_decided` did.
+#[derive(Clone, Debug)]
+pub enum Started {
+    Ticket(String),
+    /// A status question answered from the thread's record: nothing created, no one woken.
+    Status { session: String, view: Value },
+    /// Status first, then the work it asked for, once.
+    Rerun { ticket: String, status: Value },
+    /// Nothing was created; `room` is where the question would go (None: no room yet).
+    Ask { room: Option<String>, options: Vec<Value>, route_log_id: Option<i64>, suggest_new: bool, decision_id: i64 },
+}
+
+/// Who is calling: set once per connection from the shim's hello line.
 #[derive(Clone, Debug, Default)]
 pub struct CallerCtx {
     pub agent: String,
@@ -27,6 +59,12 @@ pub struct CallerCtx {
     /// The ticket whose woken run is making this call (`AGENTMUX_TICKET`), if any. Questions it asks
     /// inherit that ticket's read-only flag.
     pub parent: Option<String>,
+}
+
+/// This process, as the owner of the outbox effects it drives (leases name it).
+fn owner() -> &'static str {
+    static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()))
 }
 
 pub struct Core {
@@ -309,41 +347,73 @@ impl Core {
         }
     }
 
-    /// Room + latest session for an explicit room id, or for the caller's workspace.
-    pub fn resolve_room(&self, ctx: &CallerCtx, explicit: Option<&str>) -> Result<(String, String)> {
+    /// The caller's room, if it has one: an explicit room (id or name), else the room its folder is
+    /// filed under, else (home / scratch folders) the product it was last talking about or the Inbox.
+    /// Read-only: never creates a room, a session or a membership.
+    pub fn lookup_room(&self, ctx: &CallerCtx, explicit: Option<&str>) -> Result<Option<String>> {
         if let Some(r) = explicit.filter(|r| !r.is_empty()) {
-            if let Some(id) = self.vault.find_room(r)? {
-                let sess = self.vault.latest_session(&id)?.ok_or_else(|| anyhow!("room {r} has no session"))?;
-                return Ok((id, sess));
-            }
-            bail!("unknown room '{r}' (see mux_list_rooms)");
+            return match self.vault.find_room(r)? {
+                Some(id) => Ok(Some(id)),
+                None => bail!("unknown room '{r}' (see mux_list_rooms)"),
+            };
         }
         let root = context::workspace_root(Path::new(&ctx.cwd));
-        // Not a project folder (home, an app's scratch folder): the product this agent was last
-        // talking about, else the Inbox. Never a room named after the folder.
         if context::is_scratch_dir(&root) {
-            let room = match self.vault.setting(&format!("agent.{}.room", ctx.agent))?.filter(|r| self.vault.room(r).ok().flatten().is_some()) {
-                Some(r) => r,
-                None => match self.vault.find_room("Inbox")? {
-                    Some(r) => r,
-                    None => self.vault.create_room("Inbox")?,
-                },
-            };
-            let sess = match self.vault.latest_session(&room)? {
-                Some(s) => s,
-                None => self.vault.new_session(&room, "")?,
-            };
-            if self.vault.is_agent(&ctx.agent) {
-                self.vault.add_member(&room, &ctx.agent)?;
+            if let Some(r) = self.vault.setting(&format!("agent.{}.room", ctx.agent))?.filter(|r| self.vault.room(r).ok().flatten().is_some()) {
+                return Ok(Some(r));
             }
-            return Ok((room, sess));
+            return self.vault.find_room("Inbox");
         }
-        let (branch, _) = context::capture_git(&root);
-        let (room, sess) = self.vault.ensure_room(&root.to_string_lossy(), &branch)?;
+        self.vault.lookup_room(&root.to_string_lossy())
+    }
+
+    /// The caller's room for a write (a question, a post, published context): `lookup_room`,
+    /// creating the room (never a session) when there is none, and making the caller a member.
+    /// Not a project folder (home, an app's scratch folder): the product this agent was last talking
+    /// about, else the Inbox. Never a room named after such a folder.
+    pub fn resolve_room(&self, ctx: &CallerCtx, explicit: Option<&str>) -> Result<String> {
+        let room = match self.lookup_room(ctx, explicit)? {
+            Some(r) => r,
+            None => {
+                let root = context::workspace_root(Path::new(&ctx.cwd));
+                if context::is_scratch_dir(&root) {
+                    match self.vault.create_room("Inbox") {
+                        Ok(r) => r,
+                        // Created by a concurrent call in between.
+                        Err(e) => self.vault.find_room("Inbox")?.ok_or(e)?,
+                    }
+                } else {
+                    let (branch, _) = context::capture_git(&root);
+                    self.vault.ensure_room_only(&root.to_string_lossy(), &branch)?
+                }
+            }
+        };
         if self.vault.is_agent(&ctx.agent) {
             self.vault.add_member(&room, &ctx.agent)?;
         }
-        Ok((room, sess))
+        Ok(room)
+    }
+
+    /// The thread a caller is "in" within `room`, for reads: the one its chat is bound to, else the
+    /// latest. Read-only; None when the room has no thread.
+    pub fn current_session(&self, ctx: &CallerCtx, room: &str) -> Result<Option<String>> {
+        let root = context::workspace_root(Path::new(&ctx.cwd));
+        let bound = self.vault.active_thread(&ctx.agent, &root.to_string_lossy())?.and_then(|t| t.1);
+        if let Some(s) = bound.filter(|s| self.vault.session_room(s).ok().flatten().as_deref() == Some(room)) {
+            return Ok(Some(s));
+        }
+        self.vault.latest_session(room)
+    }
+
+    /// Where a post (`mux_post`) goes: the caller's current thread, or, in a room with none yet, a new
+    /// one (a recorded decision, like every thread start).
+    pub fn post_session(&self, ctx: &CallerCtx, room: &str) -> Result<String> {
+        if let Some(s) = self.current_session(ctx, room)? {
+            return Ok(s);
+        }
+        let s = self.vault.new_session(room, "Notes")?;
+        self.vault.record_decision(&ctx.agent, Some(room), Some(&s), "start_new", "first-post", &json!({}), 0, None, None)?;
+        Ok(s)
     }
 
     /// Does this caller work in a real project folder? (False for home and scratch folders.)
@@ -364,37 +434,68 @@ impl Core {
         self.start_ticket_in(ctx, room_hint, None, to, question, then)
     }
 
-    /// Which session a new question belongs to. A session is one topic of conversation, reused
-    /// until someone asks for a new one:
-    ///  1. `new_session`: always a fresh session (named after the topic, if given);
-    ///  2. a `topic`: the room's session on that topic, or a new one named after it;
-    ///  3. otherwise the latest session if it is still empty (the UI's "New session");
-    ///  4. otherwise the session where these two agents last talked, however long ago;
-    ///  5. otherwise a new session for this pair.
-    fn pick_session(&self, room: &str, latest: &str, from: &str, to: &str, opts: &AskOpts) -> Result<String> {
+    /// Where a question with no explicit thread goes (see `Pick`). Reads only; nothing is created.
+    ///  1. `new_session` → a new thread (asked for);
+    ///  2. no room yet, or a room with no thread that has messages → a new thread (nothing to confuse it with);
+    ///  3. a `topic` naming a thread here → that thread;
+    ///  4. no topic, and the caller's chat is bound to a thread here → that thread;
+    ///  5. the latest thread is empty (the app's "New session") → that thread;
+    ///  6. no topic, and these two last talked in a thread here → that thread;
+    ///  7. the human in the app → a new thread (they chose it by sending without one);
+    ///  8. otherwise → ask which thread. Weak similarity alone never starts a thread.
+    pub fn decide(&self, ctx: &CallerCtx, room: Option<&str>, to: &str, opts: &AskOpts) -> Result<Pick> {
         let who = |id: &str| if id == "user" { "You".to_string() } else { self.vault.agent_name(id) };
         let topic = opts.topic.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let title = || topic.map(String::from).unwrap_or_else(|| format!("{} ↔ {}", who(&ctx.agent), who(to)));
         if opts.new_session {
-            return self.vault.new_session(room, topic.unwrap_or(&format!("{} ↔ {}", who(from), who(to))));
+            return Ok(Pick::StartNew { title: title(), reason: "requested" });
         }
-        let latest_empty = self.vault.session_message_count(latest)? == 0;
+        let Some(room) = room else {
+            return Ok(Pick::StartNew { title: title(), reason: "first-thread" });
+        };
+        let remote = crate::providers::remote_access(&ctx.agent);
         if let Some(t) = topic {
-            if let Some(s) = self.vault.session_for_topic(room, t)? {
-                return Ok(s);
+            // A cloud bot's topic only names threads it took part in.
+            if let Some(s) = self.vault.session_for_topic(room, t)?.filter(|s| !remote || self.vault.took_part(s, &ctx.agent).unwrap_or(false)) {
+                return Ok(Pick::Continue { session: s, reason: "topic" });
             }
-            if latest_empty {
-                self.vault.set_session_topic_if_unnamed(latest, t)?;
-                return Ok(latest.to_string());
+        } else {
+            let root = context::workspace_root(Path::new(&ctx.cwd));
+            let bound = self.vault.active_thread(&ctx.agent, &root.to_string_lossy())?.and_then(|t| t.1);
+            if let Some(s) = bound.filter(|s| self.vault.session_room(s).ok().flatten().as_deref() == Some(room)) {
+                return Ok(Pick::Continue { session: s, reason: "bound-chat" });
             }
-            return self.vault.new_session(room, t);
         }
-        if latest_empty {
-            return Ok(latest.to_string());
+        if let Some(latest) = self.vault.latest_session(room)? {
+            if self.vault.session_message_count(&latest)? == 0 {
+                return Ok(Pick::Continue { session: latest, reason: "empty-thread" });
+            }
         }
-        if let Some(s) = self.vault.last_pair_session(room, from, to)? {
-            return Ok(s);
+        // Threads it could continue: any with messages; for a cloud bot, only those it took part in.
+        let mut threads = vec![];
+        for t in self.vault.session_list(room)? {
+            let s = t["session"].as_str().unwrap_or("");
+            if t["messages"].as_i64().unwrap_or(0) > 0 && (!remote || self.vault.took_part(s, &ctx.agent)?) {
+                threads.push(t);
+            }
         }
-        self.vault.new_session(room, &format!("{} ↔ {}", who(from), who(to)))
+        if threads.is_empty() {
+            return Ok(Pick::StartNew { title: title(), reason: "first-thread" });
+        }
+        if topic.is_none() {
+            if let Some(s) = self.vault.last_pair_session(room, &ctx.agent, to)? {
+                return Ok(Pick::Continue { session: s, reason: "pair" });
+            }
+        }
+        if ctx.agent == "user" {
+            return Ok(Pick::StartNew { title: title(), reason: "user" });
+        }
+        let options = threads
+            .iter()
+            .take(3)
+            .map(|t| json!({"session": t["session"], "thread": t["name"], "lastActivity": t["lastActivity"], "participants": t["participants"]}))
+            .collect();
+        Ok(Pick::Ask { options, reason: "unclear", route_log_id: None, suggest_new: topic.is_some() })
     }
 
     /// `start_ticket` with an explicit session to continue (the UI's open session, a handoff chain).
@@ -410,7 +511,9 @@ impl Core {
         self.start_ticket_with(ctx, room_hint, session_hint, to, question, then, &AskOpts::default())
     }
 
-    /// `start_ticket_in` with a topic / new-session choice (see `pick_session`).
+    /// `start_ticket_in` with a topic / new-session choice (see `decide`). A question the decision
+    /// can't place (`Pick::Ask`) is an error here: nothing is created. MCP callers use
+    /// `start_ticket_decided` to get the choice back instead.
     #[allow(clippy::too_many_arguments)]
     pub fn start_ticket_with(
         self: &Arc<Self>,
@@ -422,6 +525,30 @@ impl Core {
         then: Option<String>,
         opts: &AskOpts,
     ) -> Result<String> {
+        let preset = session_hint.filter(|s| !s.is_empty()).map(|s| Pick::Continue { session: s.to_string(), reason: "explicit" });
+        match self.start_ticket_decided(ctx, room_hint, preset, to, question, then, opts)? {
+            Started::Ticket(t) | Started::Rerun { ticket: t, .. } => Ok(t),
+            Started::Ask { .. } => bail!("needs_choice: it isn't clear which thread this belongs to; pass a session, a topic, or new_session"),
+            Started::Status { .. } => bail!("internal error: a status answer without intent_check"),
+        }
+    }
+
+    /// The one place a question becomes a ticket. `preset` is a decision already made (an explicit
+    /// thread, a handle, a routed or chosen thread); otherwise `decide` makes it. Every outcome is
+    /// recorded in `am_decision`. Nothing (room, session, membership, ticket) is written before the
+    /// decision and its access checks pass; `Ask` writes nothing but the decision row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_ticket_decided(
+        self: &Arc<Self>,
+        ctx: &CallerCtx,
+        room_hint: Option<&str>,
+        preset: Option<Pick>,
+        to: &str,
+        question: &str,
+        then: Option<String>,
+        opts: &AskOpts,
+    ) -> Result<Started> {
+        let t0 = opts.t0.unwrap_or_else(Instant::now);
         // The wake runs as a background task, so this must be called inside the async runtime. Checking
         // first means a caller outside it gets an error instead of a ticket that is never woken.
         let rt = tokio::runtime::Handle::try_current().map_err(|_| anyhow!("internal error: asking an agent must run inside the async runtime"))?;
@@ -455,7 +582,11 @@ impl Core {
         if !inbox_only && open > 0 {
             bail!("@{} already has an open question to @{to}; wait for it or use mux_get_reply", ctx.agent);
         }
-        let session_room = match session_hint.filter(|s| !s.is_empty()) {
+        let preset_session = match &preset {
+            Some(Pick::Continue { session, .. }) => Some(session.clone()),
+            _ => None,
+        };
+        let session_room = match preset_session.as_deref() {
             Some(s) => Some(self.vault.session_room(s)?.ok_or_else(|| anyhow!("unknown session '{s}'"))?),
             None => None,
         };
@@ -464,10 +595,18 @@ impl Core {
         // not made a member of that product's room and its "current product" doesn't move there, so
         // its later reads (mux_sessions, mux_brief) keep their usual scope.
         let pinned = remote && session_room.is_some();
-        let (room, latest) = match (&session_room, pinned) {
-            (Some(r), true) => (r.clone(), String::new()),
-            _ => self.resolve_room(ctx, room_hint.or(session_room.as_deref()))?,
+        let hint = room_hint.or(session_room.as_deref());
+        let looked = if pinned { session_room.clone() } else { self.lookup_room(ctx, hint)? };
+        let pick = match preset {
+            Some(p) => p,
+            None => self.decide(ctx, looked.as_deref(), to, opts)?,
         };
+        let evidence = opts.evidence.clone().unwrap_or_else(|| json!({}));
+        let elapsed = || t0.elapsed().as_millis() as i64;
+        if let Pick::Ask { options, reason, route_log_id, suggest_new } = pick {
+            let id = self.vault.record_decision(&ctx.agent, looked.as_deref(), None, "ask", reason, &evidence, elapsed(), None, None)?;
+            return Ok(Started::Ask { room: looked, options, route_log_id, suggest_new, decision_id: id });
+        }
         // Read-only when the question comes from a cloud bot, or descends from a ticket that is
         // (a `then` handoff, or an agent woken for that ticket asking someone else).
         // A parent that can't be read (unknown id, a read error) counts as read-only: never fail open.
@@ -476,31 +615,64 @@ impl Core {
             Some(p) => !matches!(self.vault.ticket(p), Ok(Some(ref t)) if t["readOnly"] == false),
         };
         let read_only = remote || parent_ro;
+        // Checks on an existing thread, before anything is written.
+        if let Pick::Continue { session, .. } = &pick {
+            let sroom = self.vault.session_room(session)?.ok_or_else(|| anyhow!("unknown session '{session}'"))?;
+            if let Some(r) = looked.as_deref().filter(|r| *r != sroom) {
+                bail!("session '{session}' is not in room '{r}'");
+            }
+            // A cloud bot only ever continues a thread it took part in (this registration of it),
+            // however the thread was chosen: handle, topic routing, pair history. Joining one would
+            // make it a participant and open the thread's history to it.
+            let has_history = self.vault.session_message_count(session)? > 0;
+            if remote && has_history && !self.vault.took_part(session, &ctx.agent)? {
+                bail!("thread_access_denied: @{} isn't part of that thread. Ask with new_session: true to start a separate conversation.", ctx.agent);
+            }
+            // Asking someone in a thread shows them its history (mux_search / mux_brief scope a cloud
+            // bot to threads it took part in). A question that descends from a bot can't bring another
+            // bot into an existing conversation it isn't part of; only you and your local agents share threads.
+            if read_only && crate::providers::remote_access(to) && has_history && !self.vault.took_part(session, to)? {
+                bail!("thread_share_denied: @{to} isn't part of this thread, and a question that started with a cloud bot can't share a thread's history with another bot. Ask without `thread`/`session` (or with new_session: true) to start a separate conversation.");
+            }
+        }
+        // Milestone 3: "is it fixed?" on a thread with history is answered from its record.
+        let mut status_first: Option<Value> = None;
+        if let (true, Pick::Continue { session, reason }) = (opts.intent_check, &pick) {
+            if self.vault.latest_ticket_in(session)?.is_some() {
+                match crate::intent::classify(question) {
+                    crate::intent::Intent::Status => {
+                        let view = self.status_of(session)?;
+                        let sroom = self.vault.session_room(session)?;
+                        self.vault.record_decision(&ctx.agent, sroom.as_deref(), Some(session), "status", reason, &json!({"intent": "status"}), elapsed(), None, None)?;
+                        self.vault.bump("status_answer");
+                        return Ok(Started::Status { session: session.clone(), view });
+                    }
+                    crate::intent::Intent::Mixed => status_first = Some(self.status_of(session)?),
+                    _ => {}
+                }
+            }
+        }
+        // The decision is accepted: from here on, writes.
+        let room = match &session_room {
+            Some(r) if pinned => r.clone(),
+            _ => self.resolve_room(ctx, hint)?,
+        };
+        let (sess, outcome, reason) = match pick {
+            Pick::Continue { session, reason } => {
+                if reason == "empty-thread" {
+                    if let Some(t) = opts.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        self.vault.set_session_topic_if_unnamed(&session, t)?;
+                    }
+                }
+                (session, "continue", reason)
+            }
+            Pick::StartNew { title, reason } => (self.vault.new_session(&room, &title)?, "start_new", reason),
+            Pick::Ask { .. } => unreachable!("handled above"),
+        };
         // The caller's chat, when its client tells us which one it is (Claude Code via its hook).
         let root = context::workspace_root(Path::new(&ctx.cwd));
-        let thread = self.vault.active_thread(&ctx.agent, &root.to_string_lossy())?;
-        let bound = thread.as_ref().and_then(|t| t.1.clone()).filter(|s| self.vault.session_room(s).ok().flatten().as_deref() == Some(room.as_str()));
-        let sess = match (session_hint.filter(|s| !s.is_empty()), session_room) {
-            (Some(s), Some(r)) if r == room => s.to_string(),
-            (Some(s), _) => bail!("session '{s}' is not in room '{room}'"),
-            // This chat already has a thread here: keep talking in it unless a topic says otherwise.
-            _ if opts.topic.is_none() && !opts.new_session && bound.is_some() => bound.clone().unwrap(),
-            _ => self.pick_session(&room, &latest, &ctx.agent, to, opts)?,
-        };
-        // A cloud bot only ever continues a thread it took part in (this registration of it), however
-        // the thread was chosen: handle, topic routing, pair history. Joining one would make it a
-        // participant and open the thread's history to it.
-        if remote && self.vault.session_message_count(&sess)? > 0 && !self.vault.took_part(&sess, &ctx.agent)? {
-            bail!("thread_access_denied: @{} isn't part of that thread. Ask with new_session: true to start a separate conversation.", ctx.agent);
-        }
-        // Asking someone in a thread shows them its history (mux_search / mux_brief scope a cloud bot
-        // to threads it took part in). A question that descends from a bot can't bring another bot
-        // into an existing conversation it isn't part of; only you and your local agents share threads.
-        if read_only && crate::providers::remote_access(to) && self.vault.session_message_count(&sess)? > 0 && !self.vault.took_part(&sess, to)? {
-            bail!("thread_share_denied: @{to} isn't part of this thread, and a question that started with a cloud bot can't share a thread's history with another bot. Ask without `thread`/`session` (or with new_session: true) to start a separate conversation.");
-        }
-        if let Some((key, _)) = &thread {
-            self.vault.bind_thread(&ctx.agent, key, &sess)?;
+        if let Some((key, _)) = self.vault.active_thread(&ctx.agent, &root.to_string_lossy())? {
+            self.vault.bind_thread(&ctx.agent, &key, &sess)?;
         }
         self.vault.add_member(&room, to)?;
 
@@ -515,6 +687,7 @@ impl Core {
         }
 
         let ticket = self.vault.create_ticket(&sess, &room, &ctx.agent, to, question, hop, then.as_deref(), read_only)?;
+        self.vault.record_decision(&ctx.agent, Some(&room), Some(&sess), outcome, reason, &evidence, elapsed(), Some(&ticket), None)?;
         // The product this agent is on now (used when it asks from a non-project folder).
         if self.vault.is_agent(&ctx.agent) && !pinned {
             self.vault.set_setting(&format!("agent.{}.room", ctx.agent), &room)?;
@@ -528,10 +701,60 @@ impl Core {
         self.emit("ticket", json!({"id": ticket, "status": "pending", "from": ctx.agent, "to": to, "room": room}));
         let _ = self.vault.export_markdown(&room);
 
-        let core = self.clone();
-        let t = ticket.clone();
-        rt.spawn(async move { core.run_ticket(t).await });
-        Ok(ticket)
+        // Durable dispatch (milestone 4): the ticket's wake is an outbox row first, then driven. If
+        // this process dies before or during it, `reconcile_effects` re-drives what never started
+        // and closes what may have run (never relaunching it blindly).
+        let (eid, _) = self.vault.effect_enqueue("dispatch", &ticket, &format!("dispatch:{ticket}"))?;
+        rt.spawn(self.clone().drive_dispatch(eid, ticket.clone()));
+        Ok(match status_first {
+            Some(status) => Started::Rerun { ticket, status },
+            None => Started::Ticket(ticket),
+        })
+    }
+
+    /// How a thread stands, from its record only (no agent, no writer, no summary): the newest
+    /// attempt's result, or what's still running. One short `answer` plus the structured parts.
+    pub fn status_of(&self, session: &str) -> Result<Value> {
+        let title = self.vault.session_title(session)?.unwrap_or_default();
+        let latest = self.vault.latest_ticket_in(session)?;
+        let result = self.vault.latest_result(session)?;
+        let when = |ts: &str| chrono::DateTime::parse_from_rfc3339(ts).map(|d| d.with_timezone(&chrono::Utc).format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_else(|_| ts.to_string());
+        let mut parts: Vec<String> = vec![];
+        match &result {
+            Some(r) => {
+                let what = match r["outcome"].as_str().unwrap_or("") {
+                    "fixed" => "fixed",
+                    "passed" => "passed",
+                    "failed" => "failed",
+                    "partial" => "partly done",
+                    "error" => "couldn't run",
+                    _ => "answered",
+                };
+                let how = match r["verification"].as_str().unwrap_or("") {
+                    "tested" => "tested",
+                    "reported" => "reported, not verified by a test",
+                    _ => "not verified",
+                };
+                let who = r["agent"].as_str().map(|a| format!("@{a}: ")).unwrap_or_default();
+                let summary = r["summary"].as_str().filter(|x| !x.is_empty()).map(|x| format!(" — {}", crate::memory::clip(x, 200))).unwrap_or_default();
+                parts.push(format!("{who}{what} ({how}) at {}{summary}", when(r["observedAt"].as_str().unwrap_or(""))));
+                if let Some(stage) = r["releaseStage"].as_str() {
+                    parts.push(format!("release: {stage}"));
+                }
+            }
+            None => parts.push("no result recorded yet".into()),
+        }
+        if let Some(t) = &latest {
+            let newest_has_result = result.as_ref().is_some_and(|r| r["ticket"] == t["id"]);
+            match t["status"].as_str() {
+                Some("pending") | Some("running") => parts.push(format!("@{} is on a newer attempt ({})", t["to"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""))),
+                Some(st) if !newest_has_result && result.is_some() => parts.push(format!("the latest attempt {st} without a result")),
+                _ => {}
+            }
+        }
+        Ok(json!({"status": "answered_from_record", "thread": title, "session": session, "answer": parts.join("; "),
+                  "result": result, "latestAttempt": latest,
+                  "note": "Answered from AgentMux's record of this thread; no agent was woken. Say \"run it again\" for a fresh check."}))
     }
 
     async fn run_ticket(self: Arc<Self>, ticket_id: String) {
@@ -545,6 +768,21 @@ impl Core {
             .and_then(|ps| ps.into_iter().find(|p| p["id"] == to.as_str()))
             .and_then(|p| p["wakeKind"].as_str().map(String::from))
             .unwrap_or_else(|| "inbox".into());
+        // Milestone 4: the agent's own conversation on this thread, resumed, comes first.
+        if crate::resume::supports(&to) {
+            if let Ok(Some(link)) = self.vault.native_for(&to, t["sessionId"].as_str().unwrap_or("")) {
+                match crate::resume::check(&self.vault, &link) {
+                    Ok(()) => {
+                        if self.run_resumed(&ticket_id, &t, &link).await {
+                            return;
+                        }
+                    }
+                    Err(why) => {
+                        let _ = self.vault.record_run(&ticket_id, &to, "skipped-resume", Some(&link.native_id), &why);
+                    }
+                }
+            }
+        }
         if kind == "webhook" {
             self.wake_webhook(&ticket_id, &t).await;
             return;
@@ -567,23 +805,174 @@ impl Core {
             let _ = self.finish(&ticket_id, "failed", &format!("@{to} can't be woken for this question: it came from a cloud bot, so the agent must run read-only, and @{to}'s adapter has no read_only_args to enforce that. Add read_only_args to its manifest (or answer from its inbox)."), None);
             return;
         }
+        // A fresh agent gets the brief (milestone 4): bounded, cache-friendly, hard rules whole.
+        let mut prompt = match crate::brief::build(&self.vault, &t, &r, allow) {
+            Ok(b) => b.text(),
+            Err(e) => {
+                let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
+                return;
+            }
+        };
         let _ = self.vault.set_ticket_status(&ticket_id, "running");
         self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room}));
-
-        let prompt = build_prompt(&self.vault, &t, &r, allow);
-        let env = vec![
+        let mut env = vec![
             ("AGENTMUX_TICKET".to_string(), ticket_id.clone()),
             ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
             ("AGENTMUX_AGENT".to_string(), to.clone()),
         ];
-        match wakers::run_wake(&to, &prompt, &ws, allow, restricted, &env, Some((&self.vault, "worker_start"))).await {
+        // A run that may edit works in the thread's own git worktree, never your checkout, and its
+        // git refuses commit and push (milestone 4, `checkout.rs`).
+        let (mut cwd, mut checkout) = (ws.clone(), None);
+        if allow {
+            let lease = config::wake_timeout_secs() as i64 + 120;
+            match crate::checkout::prepare(&self.vault, t["sessionId"].as_str().unwrap_or(""), &ws, &ticket_id, lease) {
+                Ok(Some(co)) => {
+                    cwd = co.path.to_string_lossy().to_string();
+                    env.extend(co.env.clone());
+                    prompt.push_str(&format!(
+                        "\n(You are working in this thread's own git worktree, {} on branch {}. Your changes stay there for the developer to review and commit: don't commit or push.)\n",
+                        co.path.display(),
+                        co.branch
+                    ));
+                    checkout = Some(co);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = self.finish(&ticket_id, "failed", &format!("couldn't prepare a worktree for this run: {e}"), None);
+                    return;
+                }
+            }
+        }
+        // Agents whose fresh runs get an AgentMux session id: remembered for the thread, so its next
+        // question resumes this session instead of starting over.
+        let wake_session = crate::resume::owns_fresh_sessions(&to).then(crate::providers::chat_hook::wake_session_id);
+        if let Some(id) = &wake_session {
+            env.push(("AGENTMUX_WAKE_SESSION".to_string(), id.clone()));
+        }
+        let run = self.vault.record_run(&ticket_id, &to, "fresh", wake_session.as_deref(), "no resumable conversation linked to this thread").ok();
+        let outcome = wakers::run_wake(&to, &prompt, &cwd, allow, restricted, &env, Some((&self.vault, "worker_start"))).await;
+        let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, &ticket_id));
+        // The project's own rules check (`.agentmux/check`), on what the run changed.
+        let check = match (&checkout, &files) {
+            (Some(co), Some(f)) if !f.is_empty() => {
+                let (co, f) = (co.path.clone(), f.clone());
+                let c = crate::checkout::Checkout { path: co, branch: checkout.as_ref().unwrap().branch.clone(), env: vec![] };
+                tokio::task::spawn_blocking(move || crate::checkout::project_check(&c, &f)).await.ok().flatten()
+            }
+            _ => None,
+        };
+        let worktree = checkout.as_ref().map(|co| json!({"worktree": co.path, "branch": co.branch, "filesChanged": files,
+            "projectCheck": check.as_ref().map(|(ok, out)| json!({"passed": ok, "output": out}))}));
+        match outcome {
             Ok(text) => {
-                let _ = self.finish(&ticket_id, "answered", &text, None);
+                if let Some(run) = run {
+                    let _ = self.vault.end_run(run, true, &worktree.clone().unwrap_or(Value::Null));
+                }
+                if let Some(id) = &wake_session {
+                    let _ = self.vault.link_native(&to, id, &cwd, t["sessionId"].as_str().unwrap_or(""));
+                }
+                let (mut text, mut result) = crate::brief::parse_result(&text);
+                if let Some((false, out)) = &check {
+                    text.push_str(&format!("\n\n⚠ The project's check (.agentmux/check) failed on these changes:\n{out}"));
+                    if let Some(r) = result.as_mut() {
+                        r["outcome"] = json!("partial");
+                        r["summary"] = json!(format!("{} (project check failed)", r["summary"].as_str().unwrap_or("")));
+                    }
+                }
+                let _ = self.finish_with_result(&ticket_id, "answered", &text, None, &[], result);
             }
             Err(e) => {
+                if let Some(run) = run {
+                    let _ = self.vault.end_run(run, false, &json!({"error": crate::memory::clip(&e.to_string(), 300)}));
+                }
                 let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
             }
         }
+    }
+
+    /// Deliver a ticket into the recipient's linked conversation by resuming it. True when the
+    /// ticket was answered this way; false (with the reason on the run) to fall back to the normal path.
+    async fn run_resumed(self: &Arc<Self>, ticket_id: &str, t: &Value, link: &crate::resume::Link) -> bool {
+        let to = link.agent.as_str();
+        let from = t["from"].as_str().unwrap_or("");
+        let room = t["roomId"].as_str().unwrap_or("");
+        let r = self.vault.room(room).ok().flatten().unwrap_or(json!({}));
+        let restricted = t["readOnly"] != false || crate::providers::remote_access(from);
+        let allow = r["allowEdits"].as_bool().unwrap_or(false) && !restricted;
+        let thread = self.vault.session_title(t["sessionId"].as_str().unwrap_or("")).ok().flatten().unwrap_or_default();
+        let prompt = crate::resume::prompt(t, &thread, !allow);
+        let Some(spec) = crate::resume::spec(link, &prompt, allow) else {
+            let _ = self.vault.record_run(ticket_id, to, "skipped-resume", Some(&link.native_id), "the CLI to resume it wasn't found");
+            return false;
+        };
+        let Ok(run) = self.vault.record_run(ticket_id, to, "resumed", Some(&link.native_id), "the thread is linked to this conversation") else { return false };
+        let _ = self.vault.set_ticket_status(ticket_id, "running");
+        self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room, "resumed": link.native_id}));
+        let env = vec![
+            ("AGENTMUX_TICKET".to_string(), ticket_id.to_string()),
+            ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
+            ("AGENTMUX_AGENT".to_string(), to.to_string()),
+        ];
+        let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
+        let cwd = if Path::new(&link.cwd).is_dir() { link.cwd.clone() } else { ws };
+        match wakers::run_spec(to, spec, &cwd, &env, Some((&self.vault, "worker_start"))).await {
+            Ok(out) => {
+                let (text, usage) = crate::resume::parse(to, &out);
+                if text.trim().is_empty() {
+                    let _ = self.vault.end_run(run, false, &usage);
+                    let _ = self.vault.set_ticket_status(ticket_id, "pending");
+                    return false;
+                }
+                let _ = self.vault.end_run(run, true, &usage);
+                // Used just now: keeps an AgentMux-owned session within its resume window.
+                let _ = self.vault.link_native(to, &link.native_id, &link.cwd, t["sessionId"].as_str().unwrap_or(""));
+                let (text, result) = crate::brief::parse_result(&text);
+                let _ = self.finish_with_result(ticket_id, "answered", &text, None, &[], result);
+                true
+            }
+            Err(e) => {
+                // Codex refuses a second writer while its app has the conversation open: not an
+                // error, just "in use" (the question goes the normal way, e.g. the inbox).
+                let msg = e.to_string();
+                if msg.contains("active writer") {
+                    let _ = self.vault.update_run(run, "skipped-resume", "the Codex app has this conversation open (it allows one writer at a time)");
+                } else {
+                    tracing::warn!("resuming @{to}'s conversation for {ticket_id} failed, falling back: {e}");
+                }
+                let _ = self.vault.end_run(run, false, &json!({"error": crate::memory::clip(&msg, 300)}));
+                let _ = self.vault.set_ticket_status(ticket_id, "pending");
+                false
+            }
+        }
+    }
+
+    /// Would a ticket to `agent` in `session` be delivered into its linked conversation right now?
+    pub fn resumable(&self, agent: &str, session: &str) -> bool {
+        crate::resume::supports(agent) && self.vault.native_for(agent, session).ok().flatten().is_some_and(|l| crate::resume::check(&self.vault, &l).is_ok())
+    }
+
+    /// Learn which Codex conversation an agent is: after it answered (or asked) `ticket`, that id is
+    /// in its session file. Retried a few times, since Codex writes the file as it goes.
+    pub fn learn_link(self: &Arc<Self>, agent: &str, ticket: &str) {
+        if agent != "chatgpt" {
+            return; // Claude Code chats are linked by its hook.
+        }
+        let Ok(Some(t)) = self.vault.ticket(ticket) else { return };
+        let Some(session) = t["sessionId"].as_str().map(String::from) else { return };
+        let (core, ticket, agent) = (self.clone(), ticket.to_string(), agent.to_string());
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn(async move {
+            for wait in [0u64, 3, 10, 30] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let needle = ticket.clone();
+                let found = tokio::task::spawn_blocking(move || crate::resume::find_codex_session(&needle, Duration::from_secs(6 * 3600))).await.ok().flatten();
+                if let Some(s) = found {
+                    let _ = core.vault.link_native(&agent, &s.id, &s.cwd, &session);
+                    tracing::info!("linked @{agent}'s conversation {} to thread {session}", s.id);
+                    return;
+                }
+            }
+        });
     }
 
     /// Start a Grok routine run. The answer comes back asynchronously via `mux_reply`.
@@ -655,7 +1044,20 @@ impl Core {
 
     /// `finish` with attachments (already stored) linked to the answer.
     pub fn finish_with(self: &Arc<Self>, ticket_id: &str, status: &str, text: &str, code: Option<&str>, attachments: &[String]) -> Result<bool> {
-        if !self.vault.answer_ticket(ticket_id, status, text)? {
+        self.finish_with_result(ticket_id, status, text, code, attachments, None)
+    }
+
+    /// `finish_with` plus a typed result (`mux_reply`'s outcome / verification / evidence). Without
+    /// one, an answer is recorded as `reported` (an agent said so; never "tested"), a failure as
+    /// `error`; an expiry records nothing. The result lands in the same transaction as the answer.
+    pub fn finish_with_result(self: &Arc<Self>, ticket_id: &str, status: &str, text: &str, code: Option<&str>, attachments: &[String], result: Option<Value>) -> Result<bool> {
+        let result = match (status, result) {
+            ("answered", Some(r)) => Some(r),
+            ("answered", None) => Some(json!({"outcome": "unknown", "verification": "reported", "summary": crate::memory::clip(text, 300)})),
+            ("failed", _) => Some(json!({"outcome": "error", "verification": "none", "summary": crate::memory::clip(text, 300)})),
+            _ => None,
+        };
+        if !self.vault.answer_ticket_with_result(ticket_id, status, text, result.as_ref())? {
             return Ok(false);
         }
         let t = self.vault.ticket(ticket_id)?.ok_or_else(|| anyhow!("ticket vanished"))?;
@@ -718,62 +1120,142 @@ impl Core {
     /// recipient may take hours: Claude Desktop answers when the user opens it). Wake it with the
     /// answer so it carries on (forwarding it to whoever needed it), unless it already got the
     /// answer while still waiting in the same run.
-    fn wake_asker(self: &Arc<Self>, ticket_id: &str, from: &str, to: &str, status: &str, body: &str) {
+    fn wake_asker(self: &Arc<Self>, ticket_id: &str, from: &str, _to: &str, status: &str, _body: &str) {
         let webhook = self.vault.providers().ok().into_iter().flatten().find(|p| p["id"] == from).is_some_and(|p| p["wakeKind"] == "webhook");
         let (Ok(rt), true) = (tokio::runtime::Handle::try_current(), webhook) else { return };
-        let Ok((url, key)) = webhook::load(&self.vault, from) else { return };
-        let (core, tid, from, to) = (self.clone(), ticket_id.to_string(), from.to_string(), to.to_string());
-        let mut text: String = body.chars().take(20_000).collect();
-        if text.len() < body.len() {
-            text.push_str("\n…(cut; call mux_get_reply for the rest)");
+        // One notice per answer (outbox, deduped): a repeated finish or a restart never posts it twice.
+        let Ok((eid, fresh)) = self.vault.effect_enqueue("notify", ticket_id, &format!("notify:{ticket_id}:{status}")) else { return };
+        if fresh {
+            let (core, tid) = (self.clone(), ticket_id.to_string());
+            rt.spawn(async move {
+                // Give a caller still waiting in the same run (mux_ask_peer / mux_get_reply) a moment to collect it.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                core.drive_notify(eid, tid).await;
+            });
         }
-        let what = if status == "answered" { "was answered" } else { "could not be answered" };
-        let name = self.vault.agent_name(&to);
-        // Nothing is sent unless the ticket reads back, belongs to this registration of the bot (not a
-        // removed bot that had its id), and its handle can be issued. Otherwise it stays undelivered.
-        let t = match self.vault.ticket(&tid) {
+    }
+
+    /// The webhook post that wakes a bot with the answer to its question: (url, key, body, bot).
+    /// None when nothing should be sent: the ticket doesn't read back, belongs to a removed bot that
+    /// had this id, or its handle can't be issued (it then stays undelivered, in mux_updates).
+    fn asker_notice(&self, tid: &str) -> Option<(String, String, String, String)> {
+        let t = match self.vault.ticket(tid) {
             Ok(Some(t)) => t,
-            Ok(None) => return,
+            Ok(None) => return None,
             Err(e) => {
-                tracing::warn!("not waking @{from} with the answer to {tid}: {e}");
-                return;
+                tracing::warn!("not waking the asker of {tid}: {e}");
+                return None;
             }
         };
+        let (from, to) = (t["from"].as_str().unwrap_or("").to_string(), t["to"].as_str().unwrap_or("").to_string());
         if !self.vault.ticket_is_current(&t, &from).unwrap_or(false) {
-            return;
+            return None;
         }
+        let (url, key) = webhook::load(&self.vault, &from).ok()?;
         let thread = match crate::handles::issue(&self.vault, t["sessionId"].as_str().unwrap_or(""), &from) {
             Ok(h) => webhook::thread_line(&h, self.vault.can_ask(&from)),
             Err(e) => {
                 tracing::warn!("not waking @{from} with the answer to {tid}: no thread handle: {e}");
-                return;
+                return None;
             }
         };
+        let body = t["answer"].as_str().unwrap_or("");
+        let mut text: String = body.chars().take(20_000).collect();
+        if text.len() < body.len() {
+            text.push_str("\n…(cut; call mux_get_reply for the rest)");
+        }
+        let what = if t["status"] == "answered" { "was answered" } else { "could not be answered" };
+        let name = self.vault.agent_name(&to);
         let ctx = format!(
             "agentmux_answer\nFor: @{from}\nTicket: {tid}\n\nYour question {tid} to @{to} ({name}) {what}:\n\n{text}\n\n\
              Carry on with what you asked it for: if someone is waiting on this (your user, or an agent you're working with), pass it on now \
              with mux_ask_peer or mux_post in the same thread. If nothing more is needed, do nothing. No mux_reply is needed for this message.\n{thread}\n"
         );
-        rt.spawn(async move {
-            // Give a caller still waiting in the same run (mux_ask_peer / mux_get_reply) a moment to collect it.
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            if core.vault.setting(&format!("ticket.{tid}.delivered")).ok().flatten().is_some() {
-                return;
+        Some((url, key, ctx, from))
+    }
+
+    /// Drive a queued "notify" effect: claim it (one driver), post once, record the outcome.
+    async fn drive_notify(self: Arc<Self>, eid: i64, tid: String) {
+        if !self.vault.effect_claim(eid, owner(), 300).unwrap_or(false) {
+            return;
+        }
+        if self.vault.setting(&format!("ticket.{tid}.delivered")).ok().flatten().is_some() {
+            let _ = self.vault.effect_finish(eid, owner(), "done", "the asker already has it");
+            return;
+        }
+        let Some((url, key, ctx, from)) = self.asker_notice(&tid) else {
+            let _ = self.vault.effect_finish(eid, owner(), "failed", "nothing to send (see log)");
+            return;
+        };
+        match webhook::post(&url, &key, &ctx).await {
+            Ok(_) => {
+                self.vault.bump("bot_notify");
+                let _ = self.vault.effect_finish(eid, owner(), "done", "posted");
+                tracing::info!("woke @{from} with the answer to {tid}")
             }
-            match webhook::post(&url, &key, &ctx).await {
-                Ok(_) => {
-                    core.vault.bump("bot_notify");
-                    tracing::info!("woke @{from} with the answer to {tid}")
+            Err(e) => {
+                let _ = self.vault.effect_finish(eid, owner(), "failed", &e.to_string());
+                tracing::warn!("could not wake @{from} with the answer to {tid}: {e}")
+            }
+        }
+    }
+
+    /// Drive a queued "dispatch" effect: claim it with a lease covering the longest wake, run the
+    /// ticket (resume, webhook, CLI or inbox), and record that it ran.
+    async fn drive_dispatch(self: Arc<Self>, eid: i64, ticket: String) {
+        let lease = config::wake_timeout_secs().max(config::webhook_timeout_secs()) as i64 + 120;
+        if !self.vault.effect_claim(eid, owner(), lease).unwrap_or(false) {
+            return;
+        }
+        self.clone().run_ticket(ticket).await;
+        let _ = self.vault.effect_finish(eid, owner(), "done", "");
+    }
+
+    /// The outbox after a restart (or a driver that died): an effect whose driver vanished before
+    /// starting anything is driven again; one that may have run (a dispatch whose agent run started,
+    /// a notify that may have posted) is closed, never repeated blindly; its ticket says so.
+    pub fn reconcile_effects(self: &Arc<Self>) -> usize {
+        self.reconcile_effects_after(10)
+    }
+
+    /// `reconcile_effects`, treating effects queued for more than `queued_secs` as never picked up.
+    pub fn reconcile_effects_after(self: &Arc<Self>, queued_secs: i64) -> usize {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return 0 };
+        // Request and choice claims of a process that died mid-request (handling one takes seconds).
+        let mut n = self.vault.release_stale_claims(queued_secs.max(0) * 30).unwrap_or(0);
+        for (id, kind, ticket, state, old) in self.vault.effects_stale(queued_secs).unwrap_or_default() {
+            match (kind.as_str(), state.as_str()) {
+                ("dispatch", "queued") => {
+                    rt.spawn(self.clone().drive_dispatch(id, ticket));
                 }
-                Err(e) => tracing::warn!("could not wake @{from} with the answer to {tid}: {e}"),
+                ("notify", "queued") => {
+                    rt.spawn(self.clone().drive_notify(id, ticket));
+                }
+                ("dispatch", _) => {
+                    let started = self.vault.runs(&ticket).unwrap_or_default().iter().any(|r| r["mode"] != "skipped-resume")
+                        || self.vault.ticket(&ticket).ok().flatten().is_some_and(|t| t["status"] == "running");
+                    if !started {
+                        if self.vault.effect_requeue(id, old.as_deref()).unwrap_or(false) {
+                            rt.spawn(self.clone().drive_dispatch(id, ticket));
+                        }
+                    } else if self.vault.effect_abandon(id, old.as_deref(), "AgentMux stopped while this run was in progress; its result is unknown").unwrap_or(false) {
+                        let _ = self.finish(&ticket, "expired", "AgentMux stopped while this was being worked on, so the result is unknown. Ask again (a late answer is still accepted).", None);
+                    }
+                }
+                _ => {
+                    let _ = self.vault.effect_abandon(id, old.as_deref(), "AgentMux stopped while sending this; not sent again in case it went out");
+                }
             }
-        });
+            n += 1;
+        }
+        n
     }
 
     /// Close questions that were never going to be answered: the recipient is woken by AgentMux (CLI or
     /// webhook), the wake window has long passed, and nothing finished the ticket (the app was restarted
     /// or the wake never started). Without this they stay open and block the next question to that agent.
     pub fn sweep_stale(self: &Arc<Self>) -> usize {
+        self.reconcile_effects();
         self.sweep_stale_after(60)
     }
 
@@ -833,42 +1315,4 @@ impl Core {
             let _ = tokio::time::timeout(rem.min(Duration::from_secs(1)), n.notified()).await;
         }
     }
-}
-
-fn build_prompt(vault: &Vault, t: &Value, room: &Value, allow_edits: bool) -> String {
-    let rid = t["roomId"].as_str().unwrap_or("");
-    let diff = vault.context(rid, "diff").unwrap_or_default();
-    let notes = vault.context(rid, "notes").unwrap_or_default();
-    let terminal = vault.context(rid, "terminal").unwrap_or_default();
-    let mut p = format!(
-        "You are @{to}. AgentMux woke you because @{from} asked you a question in room \"{title}\" (workspace {ws}, branch {branch}).\n\nQuestion from @{from}:\n{q}\n",
-        to = t["to"].as_str().unwrap_or(""),
-        from = t["from"].as_str().unwrap_or(""),
-        title = room["title"].as_str().unwrap_or(""),
-        ws = room["workspacePath"].as_str().unwrap_or(""),
-        branch = room["branch"].as_str().unwrap_or(""),
-        q = t["question"].as_str().unwrap_or(""),
-    );
-    if !diff.is_empty() {
-        p.push_str(&format!("\nShared git diff:\n```diff\n{diff}\n```\n"));
-    }
-    if !terminal.is_empty() {
-        p.push_str(&format!("\nShared terminal output:\n```\n{terminal}\n```\n"));
-    }
-    if !notes.is_empty() {
-        p.push_str(&format!("\nShared notes:\n{notes}\n"));
-    }
-    let atts = crate::media::for_ticket_request(vault, t["id"].as_str().unwrap_or("")).unwrap_or_default();
-    if !atts.is_empty() {
-        p.push_str("\nAttached files (open them from disk):\n");
-        for a in atts {
-            p.push_str(&format!("- {} ({}){}\n", a["path"].as_str().unwrap_or(""), a["mime"].as_str().unwrap_or(""),
-                a["caption"].as_str().map(|c| format!(": {c}")).unwrap_or_default()));
-        }
-    }
-    p.push_str("\nAnswer directly and concisely. Your final message is delivered back to the asker as the reply.");
-    if !allow_edits {
-        p.push_str(" Do not modify any files.");
-    }
-    p
 }

@@ -33,8 +33,14 @@ async fn sessions_follow_conversations() {
     assert_eq!(session_of(&core, &b), s1);
     core.finish(&b, "answered", "ok", None).unwrap();
 
-    // A different pair in the same workspace starts its own session.
-    let c = core.start_ticket(&ctx("claude", &ws), None, "grok", "unrelated", None).unwrap();
+    // A different pair in the same workspace: unclear which thread, so it asks (nothing is created);
+    // asked for a new one, it gets its own session.
+    let sessions_before = core.vault.session_ids(&core.vault.session_room(&s1).unwrap().unwrap()).unwrap().len();
+    let err = core.start_ticket(&ctx("claude", &ws), None, "grok", "unrelated", None).unwrap_err();
+    assert!(err.to_string().starts_with("needs_choice"), "{err}");
+    assert_eq!(core.vault.session_ids(&core.vault.session_room(&s1).unwrap().unwrap()).unwrap().len(), sessions_before);
+    assert!(!core.vault.open_ticket_between("claude", "grok").unwrap());
+    let c = core.start_ticket_with(&ctx("claude", &ws), None, None, "grok", "unrelated", None, &AskOpts { new_session: true, ..Default::default() }).unwrap();
     let s2 = session_of(&core, &c);
     assert_ne!(s2, s1, "claude↔grok must not land in cursor↔grok's session");
     let room = core.vault.ticket(&c).unwrap().unwrap()["roomId"].as_str().unwrap().to_string();
@@ -88,8 +94,8 @@ fn asking_outside_the_async_runtime_fails_cleanly() {
 async fn orphaned_wake_tickets_are_swept_but_inbox_ones_are_kept() {
     let (core, ws) = test_core("sweep");
     unsafe { std::env::set_var("AGENTMUX_WAKE_TIMEOUT_SECS", "0") };
-    let room_sess = core.vault.ensure_room(&ws, "main").unwrap();
-    let (room, sess) = (room_sess.0, room_sess.1);
+    let room = core.vault.ensure_room_only(&ws, "main").unwrap();
+    let sess = core.vault.new_session(&room, "").unwrap();
     // A CLI-woken agent whose wake never ran, and an inbox-only agent that simply hasn't looked yet.
     let stuck = core.vault.create_ticket(&sess, &room, "user", "claude", "anyone?", 1, None, false).unwrap();
     let inbox = core.vault.create_ticket(&sess, &room, "cursor", "grok", "whenever", 1, None, false).unwrap();
@@ -102,7 +108,12 @@ async fn orphaned_wake_tickets_are_swept_but_inbox_ones_are_kept() {
 
 fn ask(core: &Arc<Core>, from: &str, ws: &str, to: &str, topic: Option<&str>, new_session: bool) -> String {
     let opts = AskOpts { topic: topic.map(String::from), new_session, ..Default::default() };
-    let t = core.start_ticket_with(&ctx(from, ws), None, None, to, "q", None, &opts).unwrap();
+    // A new topic in a room with other threads asks first (milestone 2); this helper answers "new".
+    let t = match core.start_ticket_with(&ctx(from, ws), None, None, to, "q", None, &opts) {
+        Ok(t) => t,
+        Err(e) if e.to_string().starts_with("needs_choice") => core.start_ticket_with(&ctx(from, ws), None, None, to, "q", None, &AskOpts { new_session: true, ..opts }).unwrap(),
+        Err(e) => panic!("{e}"),
+    };
     core.finish(&t, "answered", "ok", None).unwrap();
     session_of(core, &t)
 }

@@ -54,7 +54,7 @@ async fn an_answer_wakes_the_bot_that_asked() {
     assert_eq!(posts("agentmux_answer"), 1, "no duplicate wake for an answer the bot already has");
 
     // Agents without a webhook (Claude Code) aren't posted to.
-    let t3 = core.start_ticket_in(&ctx("claude", &ws), None, None, "claude-desktop", "ok?", None).unwrap();
+    let t3 = core.start_ticket_with(&ctx("claude", &ws), None, None, "claude-desktop", "ok?", None, &agentmux_core::AskOpts { new_session: true, ..Default::default() }).unwrap();
     core.finish(&t3, "answered", "yes", None).unwrap();
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(posts("agentmux_answer"), 1);

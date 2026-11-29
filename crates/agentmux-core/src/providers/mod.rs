@@ -47,6 +47,9 @@ pub struct WakeRequest<'a> {
     pub workspace: &'a str,
     pub allow_edits: bool,
     pub ticket: &'a str,
+    /// A session id AgentMux chose for this run ("" = the adapter decides), so it can resume the
+    /// same session for the thread's next question (`resume.rs`).
+    pub session: &'a str,
 }
 
 /// A headless command that answers a ticket on stdout.

@@ -19,7 +19,7 @@ fn reused_names_stay_out_of_old_history_and_keep_their_own_webhooks() {
 
     // The first "Reuse" bot talks in a thread; it's removed and a new bot takes the name.
     let id = v.add_bot("Reuse").unwrap();
-    let (room, _) = v.ensure_room("/work/app", "main").unwrap();
+    let room = v.ensure_room_only("/work/app", "main").unwrap();
     let old = v.new_session(&room, "Old work").unwrap();
     v.create_ticket(&old, &room, &id, "claude", "old question", 1, None, true).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -119,7 +119,7 @@ fn two_macs_with_the_same_bot_name_stay_separate_across_repeated_restores() {
         let a_since = a.agent_since(&id).unwrap();
         a.set_setting(&format!("bot.{id}.token_bind"), &format!("{a_since}|aaaa")).unwrap();
         // Mac B's Twin talks in a room of its own.
-        let (room_b, _) = b.ensure_room("/work/b-only", "main").unwrap();
+        let room_b = b.ensure_room_only("/work/b-only", "main").unwrap();
         let sess_b = b.new_session(&room_b, "B's thread").unwrap();
         b.add_member(&room_b, &id).unwrap();
         b.create_ticket(&sess_b, &room_b, &id, "claude", "B's secret question", 1, None, true).unwrap();
@@ -180,7 +180,7 @@ fn a_removed_bots_history_never_authorizes_a_later_bot_of_the_same_name() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     let id = s1.add_bot("Gone").unwrap();
     assert_eq!(id, other);
-    let (room, _) = s1.ensure_room("/work/s1", "main").unwrap();
+    let room = s1.ensure_room_only("/work/s1", "main").unwrap();
     let sess = s1.new_session(&room, "Gone's thread").unwrap();
     s1.create_ticket(&sess, &room, &id, "claude", "the removed bot's question", 1, None, true).unwrap();
     s1.remove_bot(&id).unwrap(); // Mac 1's dump: the ticket, no bot

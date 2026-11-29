@@ -27,7 +27,11 @@ async fn questions_from_home_go_to_their_product() {
     // Cursor, from the home folder, asks about the SQLite Builder guest explorer: filed there.
     let (r, _) = tool(&core, "cursor", &home, "mux_ask_peer", json!({"to": "grok", "topic": "guest explorer iframe", "wait_s": 0,
         "question": "Guest SQLite browse redirects to https://app.sqlitebuilder.com/guest/explore. Should the explorer stay inside the marketing page in an iframe?"})).await.unwrap();
-    let t = r["ticket"].as_str().unwrap_or_else(|| panic!("asked, not unsure: {r}")).to_string();
+    // A new topic close to an existing thread ("Guest uploads"): it asks, and "new" names the thread.
+    assert_eq!(r["status"], "needs_choice", "{r}");
+    assert!(r["options"].as_array().unwrap().iter().any(|o| o["thread"] == "Guest uploads"), "{r}");
+    let (r, _) = tool(&core, "cursor", &home, "mux_ask_peer", json!({"to": "grok", "choice": r["choice"], "pick": "new", "wait_s": 0})).await.unwrap();
+    let t = r["ticket"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
     assert_eq!(v.ticket(&t).unwrap().unwrap()["roomId"], sqlite_room.as_str(), "{r}");
     assert_eq!(r["thread"], "guest explorer iframe", "a new thread named by the topic: {r}");
     core.finish(&t, "answered", "Keep it on the marketing origin.", None).unwrap();

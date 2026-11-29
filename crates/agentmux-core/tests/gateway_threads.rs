@@ -105,9 +105,15 @@ async fn two_bots_over_the_gateway_only_get_their_own_threads() {
     assert!(!e && brief["brief"].is_null() && !brief.to_string().contains(&s2), "{brief}");
     assert!(brief["threads"].as_array().unwrap().iter().any(|t| t["session"] == s1), "{brief}");
     // Nor can routing put it there: a topic matching Scout's thread doesn't land Pilot in it.
+    // (It asks which of Pilot's own threads, never offering Scout's.)
     let (e, r) = call(PILOT_TOKEN, "mux_ask_peer", json!({"to": "claude-desktop", "question": "what did pricing find?", "topic": "pricing", "wait_s": 0})).await;
     assert!(!e, "{r}");
-    assert_ne!(session_of(&core, r["ticket"].as_str().unwrap()), s2);
+    assert!(!r.to_string().contains(&s2), "{r}");
+    if let Some(t) = r["ticket"].as_str() {
+        assert_ne!(session_of(&core, t), s2);
+    } else {
+        assert_eq!(r["status"], "needs_choice", "{r}");
+    }
     assert!(!v.took_part(&s2, &pilot).unwrap());
 
     // A handle only works for the bot it was issued to.

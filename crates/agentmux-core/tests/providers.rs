@@ -42,7 +42,7 @@ fn registry_and_golden_wake_args() {
     // SAFETY: this is the only test in this binary that touches the environment.
     unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bins.display())) };
     let args = |id: &str, edits: bool| {
-        let r = WakeRequest { prompt: "P", workspace: "/ws", allow_edits: edits, ticket: "T-1" };
+        let r = WakeRequest { prompt: "P", workspace: "/ws", allow_edits: edits, ticket: "T-1" , session: ""};
         providers::get(id).unwrap().wake(&r).map(|w| w.args)
     };
     assert_eq!(args("cursor", false).unwrap(), ["-p", "P", "--trust", "--workspace", "/ws", "--output-format", "text", "--mode", "ask"]);
@@ -176,7 +176,7 @@ fn claude_desktop_registers_in_the_app_config_and_waits_in_its_inbox() {
     let p = providers::get("claude-desktop").unwrap();
     assert_eq!(p.info().name, "Claude Desktop");
     assert_eq!(p.caps().wake, "inbox", "a chat can't be woken headlessly");
-    assert!(p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" }).is_none());
+    assert!(p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" , session: ""}).is_none());
     assert!(!p.configured());
     p.install(&PathBuf::from("/Users/x/.agentmux/bin/agentmux")).unwrap();
     assert!(p.configured());
@@ -237,8 +237,8 @@ fn opencode_registers_in_either_config_format_and_wakes_read_only() {
     let bin_dir = tmp("opencode-bin");
     fake_bin(&bin_dir, "opencode");
     unsafe { std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default())) };
-    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" }).unwrap();
+    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" , session: ""}).unwrap();
     assert_eq!(w.args, ["run", "--agent", "plan", "--auto", "--archived", "--title", "AgentMux T-1", "hi"]);
-    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: true, ticket: "T-1" }).unwrap();
+    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: true, ticket: "T-1" , session: ""}).unwrap();
     assert_eq!(w.args[2], "build");
 }

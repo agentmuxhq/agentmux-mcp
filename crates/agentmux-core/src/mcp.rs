@@ -12,6 +12,10 @@ If mux_ask_peer comes back pending, keep calling mux_get_reply (it waits up to 1
 At the start of a turn, call mux_updates if you may be waiting on another agent: it lists replies and questions that arrived since you last checked. \
 Conversations are grouped into sessions by topic: pass a short `topic` to mux_ask_peer (for example \"release plan\" or \"QA\"), \
 reuse the same wording to continue that conversation later (mux_sessions lists the room's topics), and set new_session only when the user asks for a fresh one. \
+If mux_ask_peer returns status needs_choice, AgentMux isn't sure which thread the question belongs to: show the user the numbered options, \
+then call mux_ask_peer with `choice` (its id) and `pick` (their answer: an option's number or \"new\"); don't repeat the question. \
+When you answer with mux_reply about work you did, add `outcome` (fixed / passed / failed / partial / info) and `verification` \
+(tested with `evidence` of the commands you ran and what passed, or reported): later \"is it fixed?\" questions are then answered from that record without waking you. \
 If AgentMux gave you a thread handle (`wsh_…`) for some work, pass it as `thread` to mux_ask_peer when following up about that work: it goes to exactly that thread.";
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -50,9 +54,12 @@ pub fn tools() -> Vec<Value> {
                 "new_session": {"type": "boolean", "description": "Start a fresh session even if one on this topic exists. Only when the user asks for a new one"},
                 "session": {"type": "string", "description": "Continue this exact session id. Without topic or session, you continue the session where you last talked with this agent"},
                 "thread": {"type": "string", "description": "A thread handle (wsh_…) AgentMux gave you with an earlier answer, question or update. Pass it when you follow up about that same work: the question goes to exactly that thread"},
-                "then": {"type": "string", "description": "Optionally forward the answer to this agent next"}
+                "then": {"type": "string", "description": "Optionally forward the answer to this agent next"},
+                "choice": {"type": "string", "description": "Answering an earlier needs_choice: its `choice` id (pc-…). The question is kept from then; `question` and `to` may be omitted"},
+                "pick": {"type": "string", "description": "With `choice`: the user's answer, an option's number (\"1\", \"2\"…) or \"new\""},
+                "request_id": {"type": "string", "description": "Optional idempotency key: sending the same request_id again returns the first result instead of asking twice"}
             }),
-            &["to", "question"],
+            &["to"],
         ),
         tool(
             "mux_get_reply",
@@ -119,7 +126,13 @@ pub fn tools() -> Vec<Value> {
         tool(
             "mux_reply",
             "Answer a question from your inbox.",
-            json!({"ticket": {"type": "string"}, "text": {"type": "string"}, "code": {"type": "string"}, "thread": {"type": "string", "description": "Optional: the thread handle (wsh_…) that came with this question. If given, it must match the ticket's thread"}, "attachments": {"type": "array", "description": "Images, audio, video or PDFs: [{path} for a file on this Mac, or {data: base64, name, mime}], each with an optional caption", "items": {"type": "object"}}}),
+            json!({"ticket": {"type": "string"}, "text": {"type": "string"}, "code": {"type": "string"}, "thread": {"type": "string", "description": "Optional: the thread handle (wsh_…) that came with this question. If given, it must match the ticket's thread"},
+                    "outcome": {"type": "string", "enum": ["fixed", "passed", "failed", "partial", "info"], "description": "Optional typed result, so later \"is it fixed?\" questions are answered from the record without waking you"},
+                    "verification": {"type": "string", "enum": ["tested", "reported", "none"], "description": "How you know: tested (you ran it; give evidence), reported (you believe so), none"},
+                    "evidence": {"type": "object", "description": "With tested: {head, dirty, commands: [..], passed: [..], failed: [..], files_changed: [..]}"},
+                    "summary": {"type": "string", "description": "One line on the result"},
+                    "release_stage": {"type": "string", "description": "e.g. committed, deployed to staging, live"},
+                    "head": {"type": "string", "description": "The git HEAD the result was produced at"}, "attachments": {"type": "array", "description": "Images, audio, video or PDFs: [{path} for a file on this Mac, or {data: base64, name, mime}], each with an optional caption", "items": {"type": "object"}}}),
             &["ticket", "text"],
         ),
         tool(
@@ -228,7 +241,8 @@ pub async fn handle_scoped(core: &Arc<Core>, ctx: &CallerCtx, req: Value, allowe
 async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> Result<Value> {
     match name {
         "mux_whoami" => {
-            let (room, _) = core.resolve_room(ctx, None)?;
+            // Reads never create anything: a folder with no room yet reports none.
+            let room = core.lookup_room(ctx, None)?;
             let me = core.vault.providers()?.into_iter().find(|p| p["id"] == ctx.agent.as_str()).unwrap_or(json!({}));
             Ok(json!({"agent": ctx.agent, "name": core.vault.agent_name(&ctx.agent), "registered": me["registered"], "description": me["description"], "cwd": ctx.cwd, "room": room}))
         }
@@ -251,9 +265,14 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             Ok(json!(rooms))
         }
         "mux_read_context" => {
-            let (room, sess) = core.resolve_room(ctx, arg_str(a, "room"))?;
+            let Some(room) = core.lookup_room(ctx, arg_str(a, "room"))? else {
+                return Ok(json!({"room": null, "recentMessages": [], "note": "This folder has no room yet. One is created when you ask or post something."}));
+            };
             let mut r = core.vault.room(&room)?.unwrap_or(json!({}));
-            let msgs = core.vault.messages(&sess)?;
+            let msgs = match core.current_session(ctx, &room)? {
+                Some(s) => core.vault.messages(&s)?,
+                None => vec![],
+            };
             let start = msgs.len().saturating_sub(30);
             r["recentMessages"] = json!(msgs[start..]);
             Ok(r)
@@ -263,7 +282,8 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             if text.trim().is_empty() {
                 bail!("text is required");
             }
-            let (room, sess) = core.resolve_room(ctx, arg_str(a, "room"))?;
+            let room = core.resolve_room(ctx, arg_str(a, "room"))?;
+            let sess = core.post_session(ctx, &room)?;
             let (ids, desc) = store_attachments(core, ctx, a)?;
             let body = if desc.is_empty() { text.to_string() } else { format!("{text}\n{desc}") };
             let msg = core.vault.add_message(&sess, &room, &ctx.agent, Some("all"), "context_sync", &body, None, None)?;
@@ -278,7 +298,7 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
         "mux_ask_peer" => {
             let to = arg_str(a, "to").unwrap_or("");
             let q = arg_str(a, "question").unwrap_or("");
-            if q.trim().is_empty() {
+            if q.trim().is_empty() && arg_str(a, "choice").is_none() {
                 bail!("question is required");
             }
             let wait = a.get("wait_s").and_then(|v| v.as_u64()).unwrap_or(50);
@@ -289,7 +309,6 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             let topic = arg_str(a, "topic").filter(|t| !t.trim().is_empty());
             let mut session = arg_str(a, "session").filter(|s| !s.is_empty()).map(String::from);
             let mut new_session = a.get("new_session").and_then(|v| v.as_bool()).unwrap_or(false);
-            let local = !crate::providers::remote_access(&ctx.agent);
             // A thread handle names the exact thread: no routing, no pair guess. An invalid or
             // foreign handle is an error, never a silent fallback to routing.
             let via_handle = match a.get("thread") {
@@ -301,99 +320,63 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
                 }
                 Some(_) => bail!("invalid_thread_handle: `thread` must be a handle string (wsh_…)"),
             };
-            // Which product. A room named by the agent (creating it if the user picked a new name),
-            // or, for agents not running in a project folder, the router reading the conversation.
-            let mut room_hint: Option<String> = None;
-            // Continuing a conversation: a cloud bot asking someone it's just been talking with goes
-            // back to that thread and its product, never a new room. A topic can still pick another
-            // thread there. (Local agents outside a project are routed by product below instead.)
-            let pair = if !local && session.is_none() && arg_str(a, "room").filter(|r| !r.trim().is_empty()).is_none() && !core.in_project(ctx) {
-                match core.resolve_agent(to) {
-                    Ok(peer) => core.vault.recent_pair_session(&ctx.agent, &peer, 7)?,
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            if let Some((s, r)) = &pair {
-                room_hint = Some(r.clone());
-                if topic.is_none() && !new_session {
-                    session = Some(s.clone());
-                }
-            } else if let Some(r) = arg_str(a, "room").filter(|r| !r.trim().is_empty()) {
-                room_hint = Some(match core.vault.find_room(r)? {
-                    Some(id) => id,
-                    None if local => core.vault.create_room(r)?,
-                    None => bail!("unknown room '{r}'"),
-                });
-            } else if session.is_none() && local && !core.in_project(ctx) {
-                let recent = core.vault.setting(&format!("agent.{}.room", ctx.agent))?.filter(|r| core.vault.room(r).ok().flatten().is_some());
-                if topic.is_some() || recent.is_none() {
-                    match crate::router::route_product(&core.vault, &ctx.agent, topic, q, true).await? {
-                        crate::router::ProductRoute::Use { room, .. } => room_hint = Some(room),
-                        crate::router::ProductRoute::New { name } => {
-                            room_hint = Some(match core.vault.find_room(&name)? {
-                                Some(id) => id,
-                                None => core.vault.create_room(&name)?,
-                            })
-                        }
-                        crate::router::ProductRoute::Ask { options, suggested } => {
-                            return Ok(json!({"status": "needs_choice", "choice": "product", "topic": topic, "products": options, "suggestedNewProduct": suggested,
-                                "note": "AgentMux isn't sure which product this is about. Ask the user which one (or the suggested new name, or a name of their own), then call mux_ask_peer again with the same question and `room` set to that product's name."}));
-                        }
-                    }
-                }
-            }
-            let room_arg = room_hint.clone();
-            let room_arg = room_arg.as_deref().or(arg_str(a, "room"));
-            match (topic, &session) {
-                // A topic without a thread: the router decides, or hands the choice to the user.
-                (Some(t), None) if !new_session => {
-                    let (room, _) = core.resolve_room(ctx, room_arg)?;
-                    match crate::router::route(&core.vault, &ctx.agent, &room, t, q, !crate::providers::remote_access(&ctx.agent)).await? {
-                        // A bot only continues threads it took part in: a topic match on someone
-                        // else's thread counts as no match (start_ticket_with refuses it anyway).
-                        crate::router::Route::Use { session: s, .. } if local || core.vault.took_part(&s, &ctx.agent)? => session = Some(s),
-                        crate::router::Route::Use { .. } if pair.is_some() => session = pair.as_ref().map(|p| p.0.clone()),
-                        crate::router::Route::Use { .. } => new_session = true,
-                        // A bot can't ask the user which thread: unless the topic clearly matches
-                        // another thread, it stays in the conversation it's in (new_session for a fresh one).
-                        crate::router::Route::New | crate::router::Route::Ask { .. } if !local && pair.is_some() => session = pair.as_ref().map(|p| p.0.clone()),
-                        crate::router::Route::New => new_session = true,
-                        crate::router::Route::Ask { options } => {
-                            return Ok(json!({"status": "needs_choice", "topic": t, "options": options,
-                                "note": "AgentMux isn't sure which thread this belongs to. Ask the user which one (show them the options), then call mux_ask_peer again with the same question and topic plus `session` set to their choice, or `new_session: true` for a new thread."}));
-                        }
-                    }
-                }
-                // The user answered an earlier "which thread?" (a handle is not an answer to that).
-                (Some(t), Some(s)) if !via_handle => {
-                    if let Some(room) = core.vault.session_room(s)? {
-                        crate::router::resolve(&core.vault, &ctx.agent, &room, t, s)?;
-                    }
-                }
-                (Some(t), None) => {
-                    let (room, _) = core.resolve_room(ctx, room_arg)?;
-                    crate::router::resolve(&core.vault, &ctx.agent, &room, t, "new")?;
-                }
-                _ => {}
-            }
+            // One decision before anything is created (decision.rs): a redelivery, an answer to an
+            // earlier "which thread?", an explicit thread, routing, or ask.
             let (ids, desc) = store_attachments(core, ctx, a)?;
             let question = if desc.is_empty() { q.to_string() } else { format!("{q}\n{desc}") };
-            let opts = crate::core::AskOpts { topic: topic.map(String::from), new_session, attachments: ids };
-            let ticket = core.start_ticket_with(ctx, room_arg, session.as_deref(), to, &question, arg_str(a, "then").map(String::from), &opts)?;
+            let choice = match (arg_str(a, "choice").filter(|c| !c.trim().is_empty()), arg_str(a, "pick").filter(|p| !p.trim().is_empty())) {
+                (Some(c), Some(p)) => Some((c.trim().to_string(), p.trim().to_string())),
+                (Some(_), None) => bail!("`pick` is required with `choice` (an option's number, or \"new\")"),
+                _ => None,
+            };
+            let req = crate::decision::AskRequest {
+                to: to.to_string(),
+                question,
+                topic: topic.map(String::from),
+                room: arg_str(a, "room").filter(|r| !r.trim().is_empty()).map(String::from),
+                session,
+                via_handle,
+                new_session,
+                then: arg_str(a, "then").map(String::from),
+                attachments: ids,
+                request_id: arg_str(a, "request_id").map(String::from),
+                choice,
+            };
+            let mut status_before: Option<Value> = None;
+            let asked = core.handle_ask(ctx, req).await?;
+            if let crate::decision::AskResult::Ticket(t) | crate::decision::AskResult::Rerun { ticket: t, .. } = &asked {
+                core.learn_link(&ctx.agent, t);
+            }
+            let ticket = match asked {
+                crate::decision::AskResult::Ticket(t) => t,
+                crate::decision::AskResult::Rerun { ticket, status } => {
+                    status_before = Some(status);
+                    ticket
+                }
+                // Answered from the record: nothing to wait for, no one woken.
+                crate::decision::AskResult::Status(mut v) | crate::decision::AskResult::Choice(mut v) => {
+                    bot_handles(core, ctx, &mut v)?;
+                    return Ok(v);
+                }
+            };
             let t = core.wait_ticket(&ticket, wait).await?;
             let mut view = ticket_view(&t);
             add_answer_attachments(core, &t, &mut view);
             if let Some(title) = core.vault.session_title(t["sessionId"].as_str().unwrap_or(""))? {
                 view["thread"] = json!(title);
             }
+            if let Some(st) = status_before {
+                view["statusBefore"] = st;
+            }
             bot_handles(core, ctx, &mut view)?;
             core.mark_delivered(&t)?;
             // Nothing can wake an inbox-only agent (Claude Desktop, a bot without a webhook): say
             // so plainly, so the asker doesn't think it's stuck, and tell it the user was asked.
-            if view["status"] == "pending" {
-                if let Some(note) = core.inbox_only_note(t["to"].as_str().unwrap_or("")) {
+            if matches!(view["status"].as_str(), Some("pending") | Some("running")) {
+                let (to, sess) = (t["to"].as_str().unwrap_or(""), t["sessionId"].as_str().unwrap_or(""));
+                if core.resumable(to, sess) || core.vault.runs(t["id"].as_str().unwrap_or(""))?.iter().any(|r| r["mode"] == "resumed" && r["endedAt"].is_null()) {
+                    view["delivery"] = json!(format!("Delivered into @{to}'s own conversation on this thread (resumed); its answer comes back here. Call mux_get_reply."));
+                } else if let Some(note) = core.inbox_only_note(to) {
                     view["waiting_on_user"] = json!(note);
                 }
             }
@@ -448,7 +431,7 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             Ok(json!({"room": room, "name": core.vault.room(&room)?.map(|r| r["title"].clone()), "created": created}))
         }
         "mux_rename_room" => {
-            let (room, _) = core.resolve_room(ctx, arg_str(a, "room"))?;
+            let room = core.lookup_room(ctx, arg_str(a, "room"))?.ok_or_else(|| anyhow::anyhow!("this folder has no room yet"))?;
             let name = core.rename_room(&room, arg_str(a, "name").unwrap_or(""), &ctx.agent)?;
             Ok(json!({"room": room, "name": name}))
         }
@@ -472,7 +455,9 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
         }
         "mux_inbox" => Ok(json!(core.vault.inbox(&ctx.agent)?)),
         "mux_sessions" => {
-            let (room, _) = core.resolve_room(ctx, arg_str(a, "room"))?;
+            let Some(room) = core.lookup_room(ctx, arg_str(a, "room"))? else {
+                return Ok(json!({"room": null, "sessions": [], "note": "No room yet, so no threads. One is created when you ask something."}));
+            };
             let title = core.vault.room(&room)?.map(|r| r["title"].clone()).unwrap_or(json!(room));
             Ok(json!({"room": room, "roomName": title, "sessions": core.vault.session_list(&room)?}))
         }
@@ -508,7 +493,29 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             }
             let (ids, desc) = store_attachments(core, ctx, a)?;
             let body = if desc.is_empty() { text.to_string() } else { format!("{text}\n{desc}") };
-            let accepted = core.finish_with(id, "answered", &body, arg_str(a, "code"), &ids)?;
+            // An optional typed result (milestone 3): what happened and how it was verified.
+            let result = match arg_str(a, "outcome") {
+                None => None,
+                Some(o) => {
+                    if !matches!(o, "fixed" | "passed" | "failed" | "partial" | "info") {
+                        bail!("outcome must be fixed, passed, failed, partial or info");
+                    }
+                    let verification = arg_str(a, "verification").unwrap_or("reported");
+                    if !matches!(verification, "tested" | "reported" | "none") {
+                        bail!("verification must be tested, reported or none");
+                    }
+                    if verification == "tested" && a.get("evidence").is_none_or(|e| e.is_null()) {
+                        bail!("verification \"tested\" needs `evidence` (the commands run and what passed)");
+                    }
+                    Some(json!({"outcome": o, "verification": verification, "release_stage": arg_str(a, "release_stage"),
+                                "summary": arg_str(a, "summary").map(String::from).unwrap_or_else(|| crate::memory::clip(text, 300)),
+                                "evidence": a.get("evidence").cloned().unwrap_or(Value::Null), "head_oid": arg_str(a, "head")}))
+                }
+            };
+            let accepted = core.finish_with_result(id, "answered", &body, arg_str(a, "code"), &ids, result)?;
+            // Milestone 4: remember which conversation this agent is, so the next question on the
+            // thread goes straight into it.
+            core.learn_link(&ctx.agent, id);
             let late = t["status"] == "expired";
             Ok(json!({"accepted": accepted, "note": match (accepted, late) {
                 (true, true) => "late reply delivered",
@@ -521,7 +528,7 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             if !matches!(kind, "notes" | "terminal" | "diff") {
                 bail!("kind must be notes, terminal or diff");
             }
-            let (room, _) = core.resolve_room(ctx, arg_str(a, "room"))?;
+            let room = core.resolve_room(ctx, arg_str(a, "room"))?;
             core.vault.set_context(&room, kind, arg_str(a, "content").unwrap_or(""))?;
             core.emit("context", json!({"room": room, "kind": kind}));
             let _ = core.vault.export_markdown(&room);
@@ -597,8 +604,10 @@ async fn brief(core: &Arc<Core>, ctx: &CallerCtx, a: &Value) -> Result<Value> {
     let session = if let Some(s) = arg_str(a, "session") {
         Some(s.to_string())
     } else if let Some(t) = arg_str(a, "topic") {
-        let (room, _) = core.resolve_room(ctx, arg_str(a, "room"))?;
-        core.vault.session_for_topic(&room, t)?
+        match core.lookup_room(ctx, arg_str(a, "room"))? {
+            Some(room) => core.vault.session_for_topic(&room, t)?,
+            None => None,
+        }
     } else if let Some(q) = arg_str(a, "query").or(arg_str(a, "question")) {
         let hits = memory::search(&core.vault, q, &scope, 4).await?;
         others = hits.iter().skip(1).map(|h| json!({"session": h["session"], "room": h["roomName"], "thread": h["thread"]})).collect();
@@ -609,7 +618,9 @@ async fn brief(core: &Arc<Core>, ctx: &CallerCtx, a: &Value) -> Result<Value> {
     let Some(session) = session else {
         // No thread asked for: the product brief. It summarises every thread in the product, so a
         // cloud bot doesn't get it: it gets the threads it took part in, to pick one from.
-        let (room, _) = core.resolve_room(ctx, arg_str(a, "room"))?;
+        let Some(room) = core.lookup_room(ctx, arg_str(a, "room"))? else {
+            return Ok(json!({"room": null, "brief": null, "note": "This folder has no room yet."}));
+        };
         if let memory::Scope::Participant(agent) = &scope {
             let mut mine = vec![];
             for s in core.vault.session_list(&room)? {
@@ -691,14 +702,14 @@ async fn ask_all(core: &Arc<Core>, ctx: &CallerCtx, a: &Value) -> Result<Value> 
     if q.trim().is_empty() {
         bail!("question is required");
     }
-    let (room, latest) = core.resolve_room(ctx, None)?;
     let session = if let Some(s) = arg_str(a, "session") {
         s.to_string()
-    } else if let Some(t) = arg_str(a, "topic") {
-        core.vault.session_for_topic(&room, t)?.ok_or_else(|| anyhow::anyhow!("no thread on '{t}' in this product (see mux_sessions)"))?
     } else {
-        let root = crate::context::workspace_root(std::path::Path::new(&ctx.cwd));
-        core.vault.active_thread(&ctx.agent, &root.to_string_lossy())?.and_then(|t| t.1).unwrap_or(latest)
+        let room = core.lookup_room(ctx, None)?.ok_or_else(|| anyhow::anyhow!("nobody else is in this thread yet; ask someone with mux_ask_peer first"))?;
+        match arg_str(a, "topic") {
+            Some(t) => core.vault.session_for_topic(&room, t)?.ok_or_else(|| anyhow::anyhow!("no thread on '{t}' in this product (see mux_sessions)"))?,
+            None => core.current_session(ctx, &room)?.ok_or_else(|| anyhow::anyhow!("no thread here yet; ask someone with mux_ask_peer first"))?,
+        }
     };
     let members: Vec<String> = core.vault.session_members(&session)?.into_iter().filter(|m| *m != ctx.agent).collect();
     if members.is_empty() {

@@ -11,20 +11,22 @@
 
 use crate::{engines, memory, vault::Vault};
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
 pub enum Route {
     /// Continue this thread.
     Use { session: String, method: &'static str, confidence: f64 },
-    /// Start a new thread named after the topic.
+    /// No thread in this room to confuse it with: a new one named after the topic.
     New,
-    /// Unsure: let the user pick from these (`session`, `thread`, `why`).
-    Ask { options: Vec<Value> },
+    /// Unsure: let the user pick from these (`session`, `thread`, `currentState`, `match`), or a new
+    /// thread. `log_id` is the `route_log` row to resolve with the answer; `suggest_new` when the
+    /// engine or the scores lean towards a new topic. Weak similarity alone never starts a thread.
+    Ask { options: Vec<Value>, log_id: i64, suggest_new: bool },
 }
 
-/// Auto-route at or above this; ask between `ASK_FLOOR` and here; a new thread below the floor.
+/// Auto-route at or above this; ask below it (suggesting a new thread under `ASK_FLOOR`).
 const SURE: f64 = 0.7;
 const ASK_FLOOR: f64 = 0.35;
 
@@ -78,9 +80,10 @@ fn option(c: &Candidate) -> Value {
     json!({"session": c.session, "thread": c.title, "currentState": c.state, "match": (c.score * 100.0).round() / 100.0})
 }
 
-/// Decide where a question on `topic` goes in `room`. `can_ask`: whether the caller can put the
-/// choice to a user (cloud bots can't).
-pub async fn route(vault: &Vault, agent: &str, room: &str, topic: &str, question: &str, can_ask: bool) -> Result<Route> {
+/// Where a question on `topic` goes in `room`: a thread, a new one (only when the room has no
+/// thread to confuse it with), or a question for the user. Every caller can be asked: cloud bots
+/// put the choice to their user too, so there is no silent best guess.
+pub async fn route(vault: &Vault, agent: &str, room: &str, topic: &str, question: &str) -> Result<Route> {
     if let Some(s) = vault.session_for_topic(room, topic)? {
         log(vault, agent, room, topic, "topic", Some(&s), Some(&s), 1.0, "rules", &[])?;
         return Ok(Route::Use { session: s, method: "topic", confidence: 1.0 });
@@ -91,12 +94,15 @@ pub async fn route(vault: &Vault, agent: &str, room: &str, topic: &str, question
     // With a decision engine on, it judges meaning itself, so it sees the threads even when no
     // words overlap; without one, a weak best match means a new topic.
     let engine_on = engines::Engine::load(vault, "decide").enabled();
-    if cands.is_empty() || (top_score < ASK_FLOOR && !engine_on) {
-        log(vault, agent, room, topic, "new", None, top.map(|c| c.session.as_str()), top_score, "rules", &[])?;
+    if cands.is_empty() {
+        log(vault, agent, room, topic, "new", None, None, 0.0, "rules", &[])?;
         return Ok(Route::New);
     }
     let shortlist: Vec<&Candidate> = cands.iter().take(4).collect();
     let options: Vec<Value> = shortlist.iter().map(|c| option(c)).collect();
+    if top_score < ASK_FLOOR && !engine_on {
+        return unsure(vault, agent, room, topic, &cands, options, top_score, "rules", true);
+    }
 
     // A decision engine, when one is configured.
     let mut choices: Vec<(String, String)> = shortlist
@@ -115,13 +121,12 @@ pub async fn route(vault: &Vault, agent: &str, room: &str, topic: &str, question
                         log(vault, agent, room, topic, "decided", Some(&c.session), top.map(|c| c.session.as_str()), d.confidence, &d.engine, &options)?;
                         Route::Use { session: c.session.clone(), method: "decided", confidence: d.confidence }
                     }
-                    None => {
-                        log(vault, agent, room, topic, "new", None, top.map(|c| c.session.as_str()), d.confidence, &d.engine, &options)?;
-                        Route::New
-                    }
+                    // A confident "new topic" still asks (suggesting new): starting a thread
+                    // needs the user's yes.
+                    None => return unsure(vault, agent, room, topic, &cands, options, d.confidence, &d.engine, true),
                 });
             }
-            return unsure(vault, agent, room, topic, &cands, options, can_ask, d.confidence, &d.engine);
+            return unsure(vault, agent, room, topic, &cands, options, d.confidence, &d.engine, picked.is_none());
         }
         Ok(None) => {}
         Err(e) => tracing::warn!("decide engine failed, using the built-in rules: {e}"),
@@ -133,52 +138,31 @@ pub async fn route(vault: &Vault, agent: &str, room: &str, topic: &str, question
         log(vault, agent, room, topic, "semantic", Some(s), Some(s), top_score, "rules", &options)?;
         return Ok(Route::Use { session: s.clone(), method: "semantic", confidence: top_score });
     }
-    unsure(vault, agent, room, topic, &cands, options, can_ask, top_score, "rules")
+    let lean_new = top_score < ASK_FLOOR;
+    unsure(vault, agent, room, topic, &cands, options, top_score, "rules", lean_new)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unsure(vault: &Vault, agent: &str, room: &str, topic: &str, cands: &[Candidate], options: Vec<Value>, can_ask: bool, conf: f64, engine: &str) -> Result<Route> {
+fn unsure(vault: &Vault, agent: &str, room: &str, topic: &str, cands: &[Candidate], options: Vec<Value>, conf: f64, engine: &str, suggest_new: bool) -> Result<Route> {
     let top = cands.first().map(|c| c.session.as_str());
-    if can_ask {
-        log(vault, agent, room, topic, "asked", None, top, conf, engine, &options)?;
-        return Ok(Route::Ask { options });
-    }
-    // Nobody to ask: the best match if it's reasonable, else a new thread.
-    match cands.first().filter(|c| c.score >= 0.5) {
-        Some(c) => {
-            log(vault, agent, room, topic, "best-guess", Some(&c.session), top, conf, engine, &options)?;
-            Ok(Route::Use { session: c.session.clone(), method: "best-guess", confidence: c.score })
-        }
-        None => {
-            log(vault, agent, room, topic, "new", None, top, conf, engine, &options)?;
-            Ok(Route::New)
-        }
-    }
+    let log_id = log(vault, agent, room, topic, "asked", None, top, conf, engine, &options)?;
+    Ok(Route::Ask { options, log_id, suggest_new })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn log(vault: &Vault, agent: &str, room: &str, topic: &str, method: &str, chosen: Option<&str>, top: Option<&str>, conf: f64, engine: &str, options: &[Value]) -> Result<()> {
-    vault.conn().execute(
+fn log(vault: &Vault, agent: &str, room: &str, topic: &str, method: &str, chosen: Option<&str>, top: Option<&str>, conf: f64, engine: &str, options: &[Value]) -> Result<i64> {
+    let c = vault.conn();
+    c.execute(
         "INSERT INTO route_log(at, agent, room_id, topic, method, chosen, top, confidence, engine, options) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![crate::vault::now(), agent, room, topic, method, chosen, top, conf, engine, serde_json::to_string(options)?],
     )?;
-    Ok(())
+    Ok(c.last_insert_rowid())
 }
 
-/// The user answered an "unsure": record what they picked (a session id, or "new").
-pub fn resolve(vault: &Vault, agent: &str, room: &str, topic: &str, picked: &str) -> Result<bool> {
-    let id: Option<i64> = vault
-        .conn()
-        .query_row(
-            "SELECT id FROM route_log WHERE agent = ?1 AND room_id = ?2 AND topic = ?3 AND method = 'asked' AND resolved IS NULL
-             AND at >= ?4 ORDER BY id DESC LIMIT 1",
-            params![agent, room, topic, (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(id) = id else { return Ok(false) };
-    vault.conn().execute("UPDATE route_log SET resolved = ?2 WHERE id = ?1", params![id, picked])?;
-    Ok(true)
+/// The user answered an "asked" route (row `id`): record what they picked (a session id, or "new").
+/// Only an unresolved row is updated, so a second answer to the same question is ignored.
+pub fn resolve_id(vault: &Vault, id: i64, picked: &str) -> Result<bool> {
+    Ok(vault.conn().execute("UPDATE route_log SET resolved = ?2 WHERE id = ?1 AND method = 'asked' AND resolved IS NULL", params![id, picked])? == 1)
 }
 
 /// How routing is doing, and whether a stronger decision model would help.

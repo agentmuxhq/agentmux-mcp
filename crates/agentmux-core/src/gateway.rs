@@ -1220,11 +1220,17 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
         if p < threshold {
             return None;
         }
+        // Recorded as a decision, never by creating a room or thread. If the Cloud bots room already
+        // has a thread, the block is also shown there.
+        let text = format!("Blocked a question from @{agent}: the guard rated it {p:.2} likely to be a prompt injection. It was: {}", crate::memory::clip(question, 400));
         let home = crate::config::home().to_string_lossy().to_string();
-        if let Ok((room, sess)) = v.ensure_room(&home, "") {
-            let text = format!("Blocked a question from @{agent}: the guard rated it {p:.2} likely to be a prompt injection. It was: {}", crate::memory::clip(question, 400));
-            if let Ok(msg) = v.add_message(&sess, &room, "agentmux", Some("user"), "system", &text, None, None) {
-                self.core.emit("message", msg);
+        let room = v.lookup_room(&home).ok().flatten();
+        let _ = v.record_decision(agent, room.as_deref(), None, "blocked", "guard", &json!({"rating": p, "question": crate::memory::clip(question, 400)}), 0, None, None);
+        if let Some(room) = room {
+            if let Ok(Some(sess)) = v.latest_session(&room) {
+                if let Ok(msg) = v.add_message(&sess, &room, "agentmux", Some("user"), "system", &text, None, None) {
+                    self.core.emit("message", msg);
+                }
             }
         }
         Some(format!("AgentMux's guard blocked this question (rated {p:.2} likely to be a prompt injection). Rephrase it as a plain request."))

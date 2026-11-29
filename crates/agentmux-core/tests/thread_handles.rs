@@ -61,9 +61,10 @@ async fn a_bot_follow_up_with_its_handle_lands_in_the_same_thread() {
     assert_ne!(session_of(&core, &t2), s1);
     tool(&core, "claude-desktop", &root, "mux_reply", json!({"ticket": t2, "text": "looking"})).await.unwrap();
 
-    // "is it fixed?" about the PostHog bug, with the handle: same thread, no new thread.
+    // A follow-up request about the PostHog bug, with the handle: same thread, no new thread. (A pure
+    // "is it fixed?" is answered from the thread's record instead, milestone 3: tests/status_loop.rs.)
     let before = total_sessions(&core);
-    let (r3, _) = tool(&core, &bot, &ws, "mux_ask_peer", json!({"to": "claude-desktop", "question": "is it fixed?", "wait_s": 0, "thread": h1})).await.unwrap();
+    let (r3, _) = tool(&core, &bot, &ws, "mux_ask_peer", json!({"to": "claude-desktop", "question": "Please also check the PostHog init on Safari.", "wait_s": 0, "thread": h1})).await.unwrap();
     let t3 = r3["ticket"].as_str().unwrap().to_string();
     assert_eq!(session_of(&core, &t3), s1, "the follow-up lands in the PostHog thread");
     assert_eq!(total_sessions(&core), before, "no new thread");
@@ -166,6 +167,6 @@ async fn a_handle_into_a_product_thread_keeps_scope_read_only_and_context_privat
     assert_eq!(handoff["readOnly"], true, "a then-handoff inherits read-only");
 
     // A local question with no bot ancestry stays editable as before.
-    let t4 = core.start_ticket_in(&ctx("cursor", &ws), None, None, "claude-desktop", "local question", None).unwrap();
+    let t4 = core.start_ticket_with(&ctx("cursor", &ws), None, None, "claude-desktop", "local question", None, &agentmux_core::AskOpts { new_session: true, ..Default::default() }).unwrap();
     assert_eq!(v.ticket(&t4).unwrap().unwrap()["readOnly"], false);
 }

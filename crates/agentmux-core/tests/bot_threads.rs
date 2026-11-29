@@ -62,8 +62,10 @@ async fn a_bot_asking_back_stays_in_the_conversation() {
     let err = tool(&core, &bot, &home, "mux_ask_peer", json!({"to": "claude-desktop", "question": "one too many", "wait_s": 0})).await.unwrap_err();
     assert!(err.contains("10 questions waiting"), "{err}");
     assert!(core.inbox_only_note("claude").is_none(), "agents that get woken don't need the user");
-    let t = core.start_ticket_in(&ctx(&bot, &home), None, None, "claude", "Woken agent?", None).unwrap();
-    assert!(core.start_ticket_in(&ctx(&bot, &home), None, None, "claude", "Again?", None).unwrap_err().to_string().contains("already has an open question"));
+    // A new agent in a product the bot has threads in: unclear which thread, so it asks.
+    assert!(core.start_ticket_in(&ctx(&bot, &home), None, None, "claude", "Woken agent?", None).unwrap_err().to_string().contains("needs_choice"));
+    let t = core.start_ticket_with(&ctx(&bot, &home), None, None, "claude", "Woken agent?", None, &agentmux_core::AskOpts { new_session: true, ..Default::default() }).unwrap();
+    assert!(core.start_ticket_with(&ctx(&bot, &home), None, None, "claude", "Again?", None, &agentmux_core::AskOpts { new_session: true, ..Default::default() }).unwrap_err().to_string().contains("already has an open question"));
     core.finish(&t, "answered", "ok", None).unwrap();
 
     // A bot with no history with that agent: the Inbox, never a room named after AgentMux's folder.

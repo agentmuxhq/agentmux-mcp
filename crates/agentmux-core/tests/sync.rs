@@ -83,7 +83,8 @@ async fn two_macs_share_through_a_git_remote() {
     // ── Mac A has some history ──
     let a = mac(&base, "a");
     let bot = a.add_bot("Job Hunter").unwrap();
-    let (room, sess) = a.ensure_room("/work/checkout-service", "fix/webhook").unwrap();
+    let room = a.ensure_room_only("/work/checkout-service", "fix/webhook").unwrap();
+    let sess = a.new_session(&room, "").unwrap();
     a.add_member(&room, "cursor").unwrap();
     let t = a.create_ticket(&sess, &room, "cursor", "claude", "why is the secret empty?", 1, None, false).unwrap();
     a.add_message(&sess, &room, "cursor", Some("claude"), "a2a_request", "why is the secret empty? gho_abcdefghijklmnopqrstuvwxyz0123", None, Some(&t)).unwrap();

@@ -63,7 +63,7 @@ wake = { binary = "echo-agent", args = ["--ask", "{prompt}"], read_only_args = [
     assert_eq!(done["status"], "failed", "{done}");
     assert!(done["answer"].as_str().unwrap().contains("read_only_args"), "{done}");
     assert_eq!(core.vault.counter("worker_start").unwrap(), 1, "the ordinary command never launched");
-    let t = core.start_ticket(&bctx, None, "echo-ro", "ping", None).unwrap();
+    let t = core.start_ticket_with(&bctx, None, None, "echo-ro", "ping", None, &agentmux_core::AskOpts { new_session: true, ..Default::default() }).unwrap();
     let done = core.wait_ticket(&t, 10).await.unwrap();
     assert_eq!(done["status"], "answered", "{done}");
     assert_eq!(core.vault.counter("worker_start").unwrap(), 2);

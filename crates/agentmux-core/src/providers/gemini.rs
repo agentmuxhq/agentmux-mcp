@@ -81,7 +81,8 @@ impl Provider for Gemini {
             // stays out of it.
             args: vec![
                 s("-p"), s(r.prompt), s("--skip-trust"), s("--approval-mode"), s(if r.allow_edits { "auto_edit" } else { "plan" }),
-                s("--output-format"), s("text"), s("--session-id"), chat_hook::wake_session_id(),
+                s("--output-format"), s("text"), s("--session-id"),
+                if r.session.is_empty() { chat_hook::wake_session_id() } else { s(r.session) },
             ],
         })
     }

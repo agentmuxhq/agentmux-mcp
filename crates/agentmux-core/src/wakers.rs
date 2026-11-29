@@ -88,14 +88,28 @@ pub async fn run_wake(
     count: Option<(&crate::vault::Vault, &str)>,
 ) -> Result<String> {
     let ticket = extra_env.iter().find(|(k, _)| k == "AGENTMUX_TICKET").map(|(_, v)| v.as_str()).unwrap_or("");
+    let session = extra_env.iter().find(|(k, _)| k == "AGENTMUX_WAKE_SESSION").map(|(_, v)| v.as_str()).unwrap_or("");
     let provider = crate::providers::get(agent).ok_or_else(|| anyhow!("unknown agent @{agent}"))?;
     let allow_edits = allow_edits && !restricted;
     if restricted && !provider.enforces_read_only() {
         bail!("@{agent} can't be started for this: the run must be read-only, and @{agent}'s adapter has no read_only_args to enforce that. Add read_only_args to its manifest.");
     }
     let spec = provider
-        .wake(&crate::providers::WakeRequest { prompt, workspace, allow_edits, ticket })
+        .wake(&crate::providers::WakeRequest { prompt, workspace, allow_edits, ticket, session })
         .ok_or_else(|| anyhow!("no CLI found to wake @{agent}"))?;
+    run_spec(agent, spec, workspace, extra_env, count).await
+}
+
+/// Start a prepared command (a fresh wake, or a resumed session: `resume.rs`) the same safe way:
+/// a cleared environment plus the allow-list, the wake timeout, counted only once it started, and
+/// a sign-in hint when it fails because the CLI is signed out.
+pub async fn run_spec(
+    agent: &str,
+    spec: crate::providers::WakeSpec,
+    workspace: &str,
+    extra_env: &[(String, String)],
+    count: Option<(&crate::vault::Vault, &str)>,
+) -> Result<String> {
     let bin = spec.bin;
     let mut cmd = Command::new(&bin);
     cmd.args(&spec.args)
@@ -175,7 +189,7 @@ pub fn login_hint(agent: &str, bin: &str, output: &str) -> Option<String> {
 /// what the user does next in the Terminal window it opens).
 pub fn login_command(agent: &str) -> Option<(std::path::PathBuf, Vec<String>, String)> {
     let p = crate::providers::get(agent)?;
-    let spec = p.wake(&crate::providers::WakeRequest { prompt: "", workspace: "/", allow_edits: false, ticket: "" })?;
+    let spec = p.wake(&crate::providers::WakeRequest { prompt: "", workspace: "/", allow_edits: false, ticket: "", session: "" })?;
     let (args, next) = login_steps(&cli_name(&spec.bin.to_string_lossy()))?;
     Some((spec.bin, args.into_iter().map(String::from).collect(), next.to_string()))
 }

@@ -54,6 +54,27 @@ CREATE TABLE IF NOT EXISTS am_revoked(
   agent TEXT NOT NULL, since TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(agent, since));
 CREATE TABLE IF NOT EXISTS am_counter(
   name TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS am_ingress(
+  key TEXT PRIMARY KEY, agent TEXT NOT NULL, receipt TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS am_decision(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, agent TEXT NOT NULL, room_id TEXT, session_id TEXT,
+  outcome TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT, elapsed_ms INTEGER, ticket_id TEXT, pending_id TEXT);
+CREATE TABLE IF NOT EXISTS am_result(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, session_id TEXT, room_id TEXT, agent TEXT,
+  attempt_at TEXT NOT NULL, outcome TEXT NOT NULL, verification TEXT NOT NULL, release_stage TEXT, summary TEXT,
+  evidence TEXT, head_oid TEXT, observed_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS am_result_session ON am_result(session_id, attempt_at, seq);
+CREATE TABLE IF NOT EXISTS am_run(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, agent TEXT NOT NULL, mode TEXT NOT NULL,
+  native_id TEXT, reason TEXT, started_at TEXT NOT NULL, ended_at TEXT, ok INTEGER, usage TEXT);
+CREATE TABLE IF NOT EXISTS am_effect(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, ticket_id TEXT NOT NULL, dedupe TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL, owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, note TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS am_effect_state ON am_effect(state, lease_until);
+CREATE TABLE IF NOT EXISTS am_pending(
+  id TEXT PRIMARY KEY, agent TEXT NOT NULL, room_id TEXT NOT NULL, request TEXT NOT NULL, options TEXT NOT NULL,
+  route_log_id INTEGER, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, consumed_by TEXT, consumed_at TEXT);
 "#;
 
 /// Settings that travel with a sync. Webhook URLs, tokens and tunnel ids are deliberately absent:
@@ -67,6 +88,27 @@ pub const SYNC_SETTINGS: &[&str] = &[
     "tunnel.autostart",
     "updates.auto",
 ];
+
+/// Result of claiming a request key (`Vault::ingress_claim`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ingress {
+    New,
+    Done(String),
+    InFlight,
+}
+
+/// Result of claiming a pending choice (`Vault::pending_claim`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingClaim {
+    /// Ours to resolve; finish or release with this token.
+    Claimed(String),
+    /// Already resolved into this ticket.
+    Done(String),
+    /// Being resolved right now by another call.
+    InFlight,
+    Expired,
+    NotFound,
+}
 
 pub struct Vault {
     conn: Mutex<Connection>,
@@ -346,21 +388,22 @@ impl Vault {
 
     // ---------- rooms / sessions ----------
 
-    /// Find or create the room for a workspace; returns (room_id, session_id).
-    pub fn ensure_room(&self, workspace: &str, branch: &str) -> Result<(String, String)> {
-        // A folder assigned to a product room (`assign_folder`) goes there.
-        let mapped: Option<String> = self
+    /// The room a workspace folder is filed under, if any. Read-only.
+    pub fn lookup_room(&self, workspace: &str) -> Result<Option<String>> {
+        Ok(self
             .conn
             .lock()
             .unwrap()
             .query_row("SELECT f.room_id FROM room_folders f JOIN rooms r ON r.id = f.room_id WHERE f.path = ?1", params![workspace], |r| r.get(0))
-            .optional()?;
-        if let Some(room) = mapped {
-            let sess = match self.latest_session(&room)? {
-                Some(s) => s,
-                None => self.new_session(&room, "")?,
-            };
-            return Ok((room, sess));
+            .optional()?)
+    }
+
+    /// Find or create the room for a workspace. Creates no session: threads are only started by an
+    /// accepted decision (`Core::start_ticket_decided`) or the UI's explicit "New session".
+    pub fn ensure_room_only(&self, workspace: &str, branch: &str) -> Result<String> {
+        // A folder assigned to a product room (`assign_folder`) goes there.
+        if let Some(room) = self.lookup_room(workspace)? {
+            return Ok(room);
         }
         let slug = slugify(workspace);
         // Cloud bots have no folder; their questions use the AgentMux home as a neutral room.
@@ -376,25 +419,7 @@ impl Vault {
         )?;
         c.execute("UPDATE rooms SET branch = ?2 WHERE id = ?1 AND ?2 != ''", params![slug, branch])?;
         c.execute("INSERT OR IGNORE INTO room_folders(path, room_id) VALUES(?1, ?2)", params![workspace, slug])?;
-        let sess: Option<String> = c
-            .query_row(
-                "SELECT id FROM sessions WHERE room_id = ?1 ORDER BY started_at DESC LIMIT 1",
-                params![slug],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let sid = match sess {
-            Some(s) => s,
-            None => {
-                let sid = new_id("sess");
-                c.execute(
-                    "INSERT INTO sessions(id, room_id, title, status, started_at) VALUES(?1, ?2, 'Session #1', 'Active', ?3)",
-                    params![sid, slug, now()],
-                )?;
-                sid
-            }
-        };
-        Ok((slug, sid))
+        Ok(slug)
     }
 
     pub fn latest_session(&self, room: &str) -> Result<Option<String>> {
@@ -491,7 +516,6 @@ impl Vault {
             "INSERT INTO rooms(id, title, kind, workspace_path, branch, updated_at) VALUES(?1, ?2, 'group', '', '', ?3)",
             params![id, t, now()],
         )?;
-        self.new_session(&id, "")?;
         Ok(id)
     }
 
@@ -508,7 +532,7 @@ impl Vault {
                 anyhow::bail!("unknown room '{id}'");
             }
         }
-        for table in ["sessions", "messages", "tickets", "notices"] {
+        for table in ["sessions", "messages", "tickets", "notices", "am_result", "am_decision", "am_pending"] {
             tx.execute(&format!("UPDATE {table} SET room_id = ?2 WHERE room_id = ?1"), params![from, into])?;
         }
         tx.execute("INSERT OR IGNORE INTO room_members(room_id, provider_id) SELECT ?2, provider_id FROM room_members WHERE room_id = ?1", params![from, into])?;
@@ -542,7 +566,11 @@ impl Vault {
         // The search index is external-content: remove its rows before the messages go.
         tx.execute("INSERT INTO messages_fts(messages_fts, rowid, text) SELECT 'delete', rowid, text FROM messages WHERE room_id = ?1", params![room])?;
         tx.execute("DELETE FROM agent_threads WHERE session_id IN (SELECT id FROM sessions WHERE room_id = ?1)", params![room])?;
-        for table in ["messages", "tickets", "notices", "attachments", "embeddings", "summaries", "briefs", "context", "room_members", "room_folders", "route_log", "sessions"] {
+        // What hangs off the room's tickets (runs, outbox effects) goes with them.
+        for table in ["am_run", "am_effect"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE ticket_id IN (SELECT id FROM tickets WHERE room_id = ?1)"), params![room])?;
+        }
+        for table in ["am_result", "am_decision", "am_pending", "messages", "tickets", "notices", "attachments", "embeddings", "summaries", "briefs", "context", "room_members", "room_folders", "route_log", "sessions"] {
             tx.execute(&format!("DELETE FROM {table} WHERE room_id = ?1"), params![room])?;
         }
         // Agents whose current room this was start fresh.
@@ -1000,12 +1028,64 @@ impl Vault {
     /// Returns false if the ticket was already closed (first answer wins). A ticket that only
     /// timed out (`expired`) still accepts a late answer.
     pub fn answer_ticket(&self, id: &str, status: &str, answer: &str) -> Result<bool> {
-        let n = self.conn.lock().unwrap().execute(
+        self.answer_ticket_with_result(id, status, answer, None)
+    }
+
+    /// Close a ticket and, in the same transaction, record its typed result (milestone 3):
+    /// `{outcome, verification, release_stage?, summary?, evidence?, head_oid?}`. Either both land or
+    /// neither does. A result belongs to its attempt (the ticket's creation time): a late answer to an
+    /// older attempt never outranks a newer one (`latest_result`).
+    pub fn answer_ticket_with_result(&self, id: &str, status: &str, answer: &str, result: Option<&Value>) -> Result<bool> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute(
             "UPDATE tickets SET status = ?2, answer = ?3, answered_at = ?4
              WHERE id = ?1 AND (status IN ('pending','running') OR (status = 'expired' AND ?2 = 'answered'))",
             params![id, status, answer, now()],
         )?;
+        if n > 0 {
+            if let Some(r) = result {
+                tx.execute(
+                    "INSERT INTO am_result(ticket_id, session_id, room_id, agent, attempt_at, outcome, verification, release_stage, summary, evidence, head_oid, observed_at)
+                     SELECT id, session_id, room_id, recipient, created_at, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM tickets WHERE id = ?1",
+                    params![id, r["outcome"].as_str().unwrap_or("unknown"), r["verification"].as_str().unwrap_or("none"),
+                            r["release_stage"].as_str(), r["summary"].as_str(), (!r["evidence"].is_null()).then(|| r["evidence"].to_string()),
+                            r["head_oid"].as_str(), now()],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(n > 0)
+    }
+
+    /// The result that describes how a thread stands now: from its newest attempt that has one
+    /// (attempt order, then record order), never a late answer to an older attempt.
+    pub fn latest_result(&self, session: &str) -> Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT ticket_id, agent, attempt_at, outcome, verification, release_stage, summary, evidence, head_oid, observed_at, seq
+             FROM am_result WHERE session_id = ?1 ORDER BY attempt_at DESC, seq DESC LIMIT 1",
+            params![session],
+            |r| {
+                let ev: Option<String> = r.get(7)?;
+                Ok(json!({"ticket": r.get::<_, String>(0)?, "agent": r.get::<_, Option<String>>(1)?, "attemptAt": r.get::<_, String>(2)?,
+                          "outcome": r.get::<_, String>(3)?, "verification": r.get::<_, String>(4)?, "releaseStage": r.get::<_, Option<String>>(5)?,
+                          "summary": r.get::<_, Option<String>>(6)?, "evidence": ev.and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+                          "headOid": r.get::<_, Option<String>>(8)?, "observedAt": r.get::<_, String>(9)?, "seq": r.get::<_, i64>(10)?}))
+            },
+        )
+        .optional()?)
+    }
+
+    /// The thread's newest attempt (ticket): {id, to, status, createdAt}.
+    pub fn latest_ticket_in(&self, session: &str) -> Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, recipient, status, created_at FROM tickets WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![session],
+            |r| Ok(json!({"id": r.get::<_, String>(0)?, "to": r.get::<_, String>(1)?, "status": r.get::<_, String>(2)?, "createdAt": r.get::<_, String>(3)?})),
+        )
+        .optional()?)
     }
 
     pub fn inbox(&self, agent: &str) -> Result<Vec<Value>> {
@@ -1115,6 +1195,303 @@ impl Vault {
         let c = self.conn.lock().unwrap();
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?1, ?2)", params![key, value])?;
         Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))?)
+    }
+
+    // ---------- decisions: ingress dedupe, the decision log, pending choices ----------
+
+    /// Claim a caller's request key. `New` = first time (the caller must later `ingress_done` or
+    /// `ingress_release`); `Done(receipt)` = already handled (a ticket or pending-choice id);
+    /// `InFlight` = another delivery of it is being handled right now.
+    pub fn ingress_claim(&self, agent: &str, request_id: &str) -> Result<Ingress> {
+        let key = format!("{agent}|{request_id}");
+        let c = self.conn.lock().unwrap();
+        if c.execute("INSERT OR IGNORE INTO am_ingress(key, agent, created_at) VALUES(?1, ?2, ?3)", params![key, agent, now()])? == 1 {
+            return Ok(Ingress::New);
+        }
+        let receipt: Option<String> = c.query_row("SELECT receipt FROM am_ingress WHERE key = ?1", params![key], |r| r.get(0))?;
+        Ok(match receipt {
+            Some(r) => Ingress::Done(r),
+            None => Ingress::InFlight,
+        })
+    }
+
+    pub fn ingress_done(&self, agent: &str, request_id: &str, receipt: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE am_ingress SET receipt = ?2 WHERE key = ?1", params![format!("{agent}|{request_id}"), receipt])?;
+        Ok(())
+    }
+
+    /// Forget a claim whose handling failed, so a retry is handled afresh.
+    pub fn ingress_release(&self, agent: &str, request_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM am_ingress WHERE key = ?1 AND receipt IS NULL", params![format!("{agent}|{request_id}")])?;
+        Ok(())
+    }
+
+    /// Record one routing decision (`outcome`: continue / start_new / ask / blocked).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_decision(
+        &self,
+        agent: &str,
+        room: Option<&str>,
+        session: Option<&str>,
+        outcome: &str,
+        reason: &str,
+        evidence: &Value,
+        elapsed_ms: i64,
+        ticket: Option<&str>,
+        pending: Option<&str>,
+    ) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO am_decision(at, agent, room_id, session_id, outcome, reason, evidence, elapsed_ms, ticket_id, pending_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![now(), agent, room, session, outcome, reason, evidence.to_string(), elapsed_ms, ticket, pending],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    /// Link an AgentMux thread to an agent's own conversation (a Codex session, a Claude Code chat):
+    /// the next question for that agent on the thread is delivered by resuming it (`resume.rs`).
+    pub fn link_native(&self, agent: &str, native_id: &str, cwd: &str, session: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO agent_threads(agent, thread_key, cwd, session_id, last_seen) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(agent, thread_key) DO UPDATE SET cwd = excluded.cwd, session_id = excluded.session_id, last_seen = excluded.last_seen",
+            params![agent, native_id, cwd, session, now()],
+        )?;
+        Ok(())
+    }
+
+    /// The agent's own conversation linked to this AgentMux thread (most recent link).
+    pub fn native_for(&self, agent: &str, session: &str) -> Result<Option<crate::resume::Link>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT thread_key, cwd, last_seen FROM agent_threads WHERE agent = ?1 AND session_id = ?2 ORDER BY last_seen DESC LIMIT 1",
+                params![agent, session],
+                |r| Ok(crate::resume::Link { agent: agent.to_string(), native_id: r.get(0)?, cwd: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                                             last_seen: r.get::<_, Option<String>>(2)?.unwrap_or_default() }),
+            )
+            .optional()?)
+    }
+
+    /// Record one run of an agent for a ticket: `mode` resumed / fresh / skipped-resume, why, and
+    /// its token usage when the CLI reports it. Returns the run id.
+    pub fn record_run(&self, ticket: &str, agent: &str, mode: &str, native_id: Option<&str>, reason: &str) -> Result<i64> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO am_run(ticket_id, agent, mode, native_id, reason, started_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![ticket, agent, mode, native_id, reason, now()],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn update_run(&self, run: i64, mode: &str, reason: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE am_run SET mode = ?2, reason = ?3 WHERE id = ?1", params![run, mode, reason])?;
+        Ok(())
+    }
+
+    pub fn end_run(&self, run: i64, ok: bool, usage: &Value) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_run SET ended_at = ?2, ok = ?3, usage = ?4 WHERE id = ?1",
+            params![run, now(), ok as i64, (!usage.is_null()).then(|| usage.to_string())],
+        )?;
+        Ok(())
+    }
+
+    /// A ticket's runs, oldest first.
+    pub fn runs(&self, ticket: &str) -> Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id, agent, mode, native_id, reason, started_at, ended_at, ok, usage FROM am_run WHERE ticket_id = ?1 ORDER BY id")?;
+        let rows = st.query_map(params![ticket], |r| {
+            let usage: Option<String> = r.get(8)?;
+            Ok(json!({"id": r.get::<_, i64>(0)?, "agent": r.get::<_, String>(1)?, "mode": r.get::<_, String>(2)?,
+                      "nativeId": r.get::<_, Option<String>>(3)?, "reason": r.get::<_, Option<String>>(4)?,
+                      "startedAt": r.get::<_, String>(5)?, "endedAt": r.get::<_, Option<String>>(6)?,
+                      "ok": r.get::<_, Option<i64>>(7)?.map(|x| x != 0), "usage": usage.and_then(|u| serde_json::from_str::<Value>(&u).ok())}))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    // ---------- the outbox: effects (dispatch a ticket, notify an asker), at most once ----------
+
+    /// Queue an effect once per `dedupe` key. Returns (id, newly queued). A second enqueue with the
+    /// same key (a retried notify, a redelivered event) gets the existing row and does nothing.
+    pub fn effect_enqueue(&self, kind: &str, ticket: &str, dedupe: &str) -> Result<(i64, bool)> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute(
+            "INSERT OR IGNORE INTO am_effect(kind, ticket_id, dedupe, state, created_at, updated_at) VALUES(?1,?2,?3,'queued',?4,?4)",
+            params![kind, ticket, dedupe, now()],
+        )?;
+        let id: i64 = c.query_row("SELECT id FROM am_effect WHERE dedupe = ?1", params![dedupe], |r| r.get(0))?;
+        Ok((id, n == 1))
+    }
+
+    /// Claim a queued effect for `owner` with a lease (compare-and-set: one driver wins).
+    pub fn effect_claim(&self, id: i64, owner: &str, lease_secs: i64) -> Result<bool> {
+        let until = (Utc::now() + chrono::Duration::seconds(lease_secs)).to_rfc3339();
+        Ok(self.conn.lock().unwrap().execute(
+            "UPDATE am_effect SET state = 'claimed', owner = ?2, lease_until = ?3, attempts = attempts + 1, updated_at = ?4 WHERE id = ?1 AND state = 'queued'",
+            params![id, owner, until, now()],
+        )? == 1)
+    }
+
+    /// Finish an effect this owner holds: `done` or `failed` (with a note).
+    pub fn effect_finish(&self, id: i64, owner: &str, state: &str, note: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_effect SET state = ?3, note = ?4, updated_at = ?5 WHERE id = ?1 AND owner = ?2 AND state = 'claimed'",
+            params![id, owner, state, note, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Effects needing attention: claimed with an expired lease (their driver died), or queued for
+    /// more than `queued_secs` (never picked up). (id, kind, ticket, state, owner).
+    pub fn effects_stale(&self, queued_secs: i64) -> Result<Vec<(i64, String, String, String, Option<String>)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, kind, ticket_id, state, owner FROM am_effect
+             WHERE (state = 'claimed' AND lease_until < ?1) OR (state = 'queued' AND created_at < ?2) ORDER BY id",
+        )?;
+        let rows = st.query_map(params![now(), (Utc::now() - chrono::Duration::seconds(queued_secs)).to_rfc3339()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Take over an effect whose lease expired (compare-and-set on the old owner): back to queued.
+    pub fn effect_requeue(&self, id: i64, old_owner: Option<&str>) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().execute(
+            "UPDATE am_effect SET state = 'queued', owner = NULL, lease_until = NULL, updated_at = ?3
+             WHERE id = ?1 AND state = 'claimed' AND owner IS ?2 AND lease_until < ?3",
+            params![id, old_owner, now()],
+        )? == 1)
+    }
+
+    /// Close an effect whose outcome can't be known (its driver died mid-run): `failed`, never re-run.
+    pub fn effect_abandon(&self, id: i64, old_owner: Option<&str>, note: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().execute(
+            "UPDATE am_effect SET state = 'failed', note = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'claimed' AND owner IS ?2 AND lease_until < ?4",
+            params![id, old_owner, note, now()],
+        )? == 1)
+    }
+
+    pub fn effects_for(&self, ticket: &str) -> Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id, kind, dedupe, state, attempts, note FROM am_effect WHERE ticket_id = ?1 ORDER BY id")?;
+        let rows = st.query_map(params![ticket], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "dedupe": r.get::<_, String>(2)?,
+                      "state": r.get::<_, String>(3)?, "attempts": r.get::<_, i64>(4)?, "note": r.get::<_, Option<String>>(5)?}))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Claims left behind by a process that died mid-request: a `request_id` claimed but never
+    /// finished, a pending choice claimed but never resolved. Released after `older_secs`, so a retry
+    /// is handled instead of being told "already being handled" forever. Returns how many.
+    pub fn release_stale_claims(&self, older_secs: i64) -> Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(older_secs)).to_rfc3339();
+        let c = self.conn.lock().unwrap();
+        let a = c.execute("DELETE FROM am_ingress WHERE receipt IS NULL AND created_at < ?1", params![cutoff])?;
+        let b = c.execute(
+            "UPDATE am_pending SET consumed_by = NULL, consumed_at = NULL WHERE consumed_by LIKE 'claim:%' AND consumed_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(a + b)
+    }
+
+    /// Test/maintenance hook: make a claimed effect's lease expire now (simulates its driver dying).
+    pub fn effect_expire_lease(&self, id: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE am_effect SET lease_until = ?2 WHERE id = ?1", params![id, (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339()])?;
+        Ok(())
+    }
+
+    /// Link an Ask decision to the pending choice it created.
+    pub fn decision_set_pending(&self, decision: i64, pending: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE am_decision SET pending_id = ?2 WHERE id = ?1", params![decision, pending])?;
+        Ok(())
+    }
+
+    /// The most recent decisions, newest first.
+    pub fn decisions(&self, limit: i64) -> Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, at, agent, room_id, session_id, outcome, reason, evidence, elapsed_ms, ticket_id, pending_id FROM am_decision ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit], |r| {
+            let ev: Option<String> = r.get(7)?;
+            Ok(json!({"id": r.get::<_, i64>(0)?, "at": r.get::<_, String>(1)?, "agent": r.get::<_, String>(2)?,
+                      "room": r.get::<_, Option<String>>(3)?, "session": r.get::<_, Option<String>>(4)?,
+                      "outcome": r.get::<_, String>(5)?, "reason": r.get::<_, String>(6)?,
+                      "evidence": ev.and_then(|e| serde_json::from_str::<Value>(&e).ok()).unwrap_or(Value::Null),
+                      "elapsedMs": r.get::<_, Option<i64>>(8)?, "ticket": r.get::<_, Option<String>>(9)?, "pending": r.get::<_, Option<String>>(10)?}))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// A durable "which thread?" choice for `agent`, valid for 24 hours. Returns its id.
+    pub fn pending_create(&self, agent: &str, room: &str, request: &Value, options: &Value, route_log_id: Option<i64>) -> Result<String> {
+        let id = new_id("pc");
+        let expires = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO am_pending(id, agent, room_id, request, options, route_log_id, created_at, expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, agent, room, request.to_string(), options.to_string(), route_log_id, now(), expires],
+        )?;
+        Ok(id)
+    }
+
+    /// A pending choice: {id, agent, room, request, options, routeLogId, expiresAt, consumedBy}.
+    pub fn pending(&self, id: &str) -> Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, agent, room_id, request, options, route_log_id, expires_at, consumed_by FROM am_pending WHERE id = ?1",
+            params![id],
+            |r| {
+                let req: String = r.get(3)?;
+                let opts: String = r.get(4)?;
+                Ok(json!({"id": r.get::<_, String>(0)?, "agent": r.get::<_, String>(1)?, "room": r.get::<_, String>(2)?,
+                          "request": serde_json::from_str::<Value>(&req).unwrap_or(Value::Null),
+                          "options": serde_json::from_str::<Value>(&opts).unwrap_or(Value::Null),
+                          "routeLogId": r.get::<_, Option<i64>>(5)?, "expiresAt": r.get::<_, String>(6)?,
+                          "consumedBy": r.get::<_, Option<String>>(7)?}))
+            },
+        )
+        .optional()?)
+    }
+
+    /// Take a pending choice for resolution (compare-and-set: one resolver wins). Only `agent`'s
+    /// own, unexpired, unconsumed choice can be claimed; it is marked with a claim token that
+    /// `pending_finish` replaces with the ticket id, or `pending_release` clears on failure.
+    pub fn pending_claim(&self, id: &str, agent: &str) -> Result<PendingClaim> {
+        let token = format!("claim:{}", uuid::Uuid::new_v4().simple());
+        let c = self.conn.lock().unwrap();
+        let n = c.execute(
+            "UPDATE am_pending SET consumed_by = ?3, consumed_at = ?4 WHERE id = ?1 AND agent = ?2 AND consumed_by IS NULL AND expires_at > ?4",
+            params![id, agent, token, now()],
+        )?;
+        if n == 1 {
+            return Ok(PendingClaim::Claimed(token));
+        }
+        let row: Option<(String, String, Option<String>)> = c
+            .query_row("SELECT agent, expires_at, consumed_by FROM am_pending WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        Ok(match row {
+            Some((a, _, _)) if a != agent => PendingClaim::NotFound,
+            None => PendingClaim::NotFound,
+            Some((_, _, Some(by))) if by.starts_with("claim:") => PendingClaim::InFlight,
+            Some((_, _, Some(ticket))) => PendingClaim::Done(ticket),
+            Some((_, _, None)) => PendingClaim::Expired,
+        })
+    }
+
+    pub fn pending_finish(&self, id: &str, token: &str, ticket: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE am_pending SET consumed_by = ?3 WHERE id = ?1 AND consumed_by = ?2", params![id, token, ticket])?;
+        Ok(())
+    }
+
+    pub fn pending_release(&self, id: &str, token: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE am_pending SET consumed_by = NULL, consumed_at = NULL WHERE id = ?1 AND consumed_by = ?2", params![id, token])?;
+        Ok(())
     }
 
     // ---------- settings (non-secret) ----------

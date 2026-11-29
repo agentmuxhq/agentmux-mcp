@@ -44,17 +44,24 @@ AgentMux finds the thread (search), brings its summary up to date, and hands ove
 
 ## Routing a topic to a thread
 
-A question that carries a valid **thread handle** (`thread: wsh_…`, see [Grok bots](./grok.md#thread-handles-follow-ups-land-in-the-same-thread)) skips routing entirely and goes to that thread.
+**Every question gets one recorded decision before anything is created:** continue a thread, start a new one, or ask which. Reads (`mux_whoami`, `mux_sessions`, `mux_read_context`, `mux_brief`, `mux_search`, `mux_inbox`, `mux_updates`) never create a room, a thread or a ticket. Decisions are kept in the vault (`am_decision`: outcome, reason, evidence, time taken).
 
-Otherwise questions carry a `topic`. In order:
+In order:
 
-1. **Exact:** a thread with that name or topic ("the release plan" = "Release plan").
-2. **Candidates:** threads scored by name, summary and (with embeddings) meaning.
-3. **Decision engine:** `builtin` rules, the writer engine, or **Jeff** picks a thread or "new", with a confidence.
-4. **Sure** (≥ 0.7): routed. **Not sure:** `mux_ask_peer` returns `status: "needs_choice"` with the candidates, and your agent asks *you* in your chat. Your answer (`session`, or `new_session`) routes the question.
-5. **Nothing close:** a new thread named after the topic.
+1. **A redelivery:** the same `request_id` from the same caller returns the first result, not a second question.
+2. **An answer to "which thread?":** `choice` + `pick` (below).
+3. **Explicit:** a valid **thread handle** (`thread: wsh_…`, see [Grok bots](./grok.md#thread-handles-follow-ups-land-in-the-same-thread)), a `session` from an agent on this Mac, or `new_session: true`.
+4. **The conversation you're in:** a chat bound to a thread (the Claude Code hook), a cloud bot's recent conversation with the same agent (unless its topic clearly names another of its threads), or the pair's last thread here.
+5. **A topic:** an exact name ("the release plan" = "Release plan") continues that thread. Otherwise threads are scored by name, summary and (with embeddings) meaning, and a decision engine (`builtin`, the writer engine, or **Jeff**) may pick one when it's **sure** (≥ 0.7).
+6. **Anything else asks.** `mux_ask_peer` returns `status: "needs_choice"` with a `choice` id and numbered `options` (the room's recent threads, plus "new"; `suggested: "new"` when nothing is close). Your agent asks *you* in your chat, then calls `mux_ask_peer` with `choice` and `pick` (`"1"`, `"2"`… or `"new"`). The question is kept, so it isn't repeated. A choice lasts 24 hours, survives a restart, and resolves once: a second answer gets the same ticket.
 
-Cloud bots can't be asked, so for them the best reasonable match is used, or a new thread.
+A new thread starts only when you ask for one, when you pick "new", when you send from the app without choosing a thread, or when the room has no thread yet to confuse it with. Weak similarity alone never starts one. Cloud bots are asked too, and are only ever offered their own threads.
+
+## "Is it fixed?" without waking anyone
+
+A short status question on a thread that has history ("is it fixed?", "did it pass?", "any update?", "ঠিক হইছে?", "live hoise?") is answered **from the thread's record**: no ticket, no agent woken, no summary written. "Run it again" (or "abar run koro") is work and creates exactly one ticket; "is it fixed? if not, run it again" gets the status first, then one ticket. Anything longer or unclear is an ordinary question for the agent. Every status answer is recorded as a decision.
+
+The record is a typed result per attempt (`am_result`), written with the answer in one transaction: `outcome` (fixed / passed / failed / partial / info), `verification` (**tested** — needs `evidence`: revision, commands, what passed or failed, files changed — or **reported**, or none), an optional release stage ("deployed to staging") and HEAD. An agent that answers without one is recorded as *reported*, never *tested*; a run that fails is *error*. The status comes from the **newest attempt** with a result, so a late success from an older attempt never hides a newer failure, and an attempt still running is mentioned.
 
 ### Is a stronger decision model worth it?
 

@@ -67,12 +67,22 @@ pub async fn fake_server(handler: Handler) -> (String, Arc<Mutex<Vec<(String, Va
     (url, seen)
 }
 
-/// Ask `to` something and answer it, returning the ticket.
+/// Ask `to` something and answer it, returning the ticket. Since milestone 2 a question AgentMux
+/// can't place asks "which thread?" instead of starting one; this fixture answers "a new thread".
 pub fn exchange(core: &Arc<Core>, from: &str, cwd: &PathBuf, to: &str, topic: Option<&str>, q: &str, answer: &str) -> String {
-    let opts = agentmux_core::AskOpts { topic: topic.map(String::from), ..Default::default() };
-    let t = core.start_ticket_with(&ctx(from, cwd), None, None, to, q, None, &opts).unwrap();
+    let t = ask_or_new(core, &ctx(from, cwd), to, topic, q);
     core.finish(&t, "answered", answer, None).unwrap();
     t
+}
+
+/// `start_ticket_with`, answering a `needs_choice` with "a new thread" (test fixtures only).
+pub fn ask_or_new(core: &Arc<Core>, c: &CallerCtx, to: &str, topic: Option<&str>, q: &str) -> String {
+    let opts = agentmux_core::AskOpts { topic: topic.map(String::from), ..Default::default() };
+    match core.start_ticket_with(c, None, None, to, q, None, &opts) {
+        Ok(t) => t,
+        Err(e) if e.to_string().starts_with("needs_choice") => core.start_ticket_with(c, None, None, to, q, None, &agentmux_core::AskOpts { new_session: true, ..opts }).unwrap(),
+        Err(e) => panic!("{e}"),
+    }
 }
 
 pub fn session_of(core: &Core, ticket: &str) -> String {

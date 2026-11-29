@@ -17,7 +17,14 @@ fn room_of(core: &Core, ticket: &str) -> String {
 }
 
 fn ask(core: &Arc<Core>, from: &str, cwd: &PathBuf) -> String {
-    let t = core.start_ticket(&ctx(from, cwd), None, "grok", "q", None).unwrap();
+    let t = match core.start_ticket(&ctx(from, cwd), None, "grok", "q", None) {
+        Ok(t) => t,
+        // Milestone 2: unclear which thread → it asks; these room tests answer "new".
+        Err(e) if e.to_string().starts_with("needs_choice") => {
+            core.start_ticket_with(&ctx(from, cwd), None, None, "grok", "q", None, &agentmux_core::AskOpts { new_session: true, ..Default::default() }).unwrap()
+        }
+        Err(e) => panic!("{e}"),
+    };
     core.finish(&t, "answered", "ok", None).unwrap();
     room_of(core, &t)
 }

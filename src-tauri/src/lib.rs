@@ -224,7 +224,7 @@ async fn ask_all(state: State<'_, AppState>, room: String, session: String, text
 }
 
 /// Settings the UI may read and change directly (everything else has its own command).
-const UI_SETTINGS: &[&str] = &["media.max_mb", "rooms.wake_on_change", "engine.guard.threshold"];
+const UI_SETTINGS: &[&str] = &["media.max_mb", "rooms.wake_on_change", "engine.guard.threshold", "resume.enabled", "resume.codex_desktop", "resume.claude_code", "resume.gemini_cli", "resume.agent_sessions"];
 
 #[tauri::command]
 fn get_app_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
@@ -330,7 +330,7 @@ fn create_room(state: State<'_, AppState>, path: String, members: Option<Vec<Str
     }
     let root = context::workspace_root(p);
     let (branch, diff) = context::capture_git(&root);
-    let (room, _) = state.core.vault.ensure_room(&root.to_string_lossy(), &branch).map_err(err)?;
+    let room = state.core.vault.ensure_room_only(&root.to_string_lossy(), &branch).map_err(err)?;
     if !diff.is_empty() {
         state.core.vault.set_context(&room, "diff", &diff).map_err(err)?;
     }
@@ -411,7 +411,7 @@ fn refresh_git(state: State<'_, AppState>, room: String) -> Result<(), String> {
     let ws = room_workspace(&state.core, &room)?;
     let (branch, diff) = context::capture_git(Path::new(&ws));
     state.core.vault.set_context(&room, "diff", &diff).map_err(err)?;
-    state.core.vault.ensure_room(&ws, &branch).map_err(err)?;
+    state.core.vault.ensure_room_only(&ws, &branch).map_err(err)?;
     state.core.emit("context", json!({"room": room, "kind": "diff"}));
     Ok(())
 }
