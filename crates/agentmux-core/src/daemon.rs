@@ -191,9 +191,16 @@ async fn handle_conn(core: Arc<Core>, gateway: Option<Arc<Gateway>>, stream: Uni
 
 /// Send one control command to whichever AgentMux process owns the socket.
 pub async fn control_request(cmd: &str) -> Result<Value> {
+    control_request_with(cmd, json!({})).await
+}
+
+/// `control_request` with arguments (merged into the request object, e.g. `{"authtoken": …}`).
+pub async fn control_request_with(cmd: &str, args: Value) -> Result<Value> {
     let stream = UnixStream::connect(config::socket_path()).await.map_err(|_| anyhow::anyhow!("AgentMux isn't running (agentmux start)"))?;
     let (r, mut w) = stream.into_split();
-    w.write_all(format!("{}\n{}\n", json!({"agentmux_control": true}), json!({"cmd": cmd})).as_bytes()).await?;
+    let mut req = if args.is_object() { args } else { json!({}) };
+    req["cmd"] = json!(cmd);
+    w.write_all(format!("{}\n{}\n", json!({"agentmux_control": true}), req).as_bytes()).await?;
     let mut lines = BufReader::new(r).lines();
     let line = lines.next_line().await?.ok_or_else(|| anyhow::anyhow!("no answer from AgentMux (it may be an older version)"))?;
     let v: Value = serde_json::from_str(&line)?;
@@ -204,7 +211,7 @@ pub async fn control_request(cmd: &str) -> Result<Value> {
     }
 }
 
-/// One request per connection: `{"cmd": "tunnel.status" | "tunnel.start" | "tunnel.stop" | "tunnel.verify" | "tunnel.restore" | "tunnel.dismiss_lost" | "tokens.reload" | "ping"}`.
+/// One request per connection: `{"cmd": "tunnel.status" | "tunnel.start" | "tunnel.stop" | "tunnel.verify" | "tunnel.restore" | "tunnel.dismiss_lost" | "tunnel.reauth" (+ `authtoken` for ngrok) | "tokens.reload" | "ping"}`.
 /// Only reachable through the 0600 socket, i.e. by this macOS user.
 async fn control(
     gateway: Option<Arc<Gateway>>,
@@ -239,6 +246,16 @@ async fn control(
             g.reload_tokens();
             json!({"ok": true, "result": true})
         }
+        // Credentials refused: log in again / refresh them, keeping the same public URL.
+        ("tunnel.reauth", Some(g)) => match g.reauth(req["authtoken"].as_str()).await {
+            Ok(_) => json!({"ok": true, "result": g.status()}),
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        },
+        // cloudflared warned it's outdated: upgrade it (brew or `cloudflared update`), restarting the tunnel.
+        ("tunnel.upgrade_cloudflared", Some(g)) => match g.upgrade_cloudflared().await {
+            Ok(v) => json!({"ok": true, "result": {"version": v, "status": g.status()}}),
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        },
         ("tunnel.verify", Some(g)) => match g.verify().await {
             Ok(m) => json!({"ok": true, "result": m}),
             Err(e) => json!({"ok": false, "error": e.to_string()}),

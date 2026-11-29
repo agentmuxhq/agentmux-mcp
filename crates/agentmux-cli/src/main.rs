@@ -42,7 +42,7 @@ enum Cmd {
     Stop,
     /// Show what's running: daemon, tunnel, agents, sync.
     Status,
-    /// Public access for cloud agents (Grok bots): status | start | stop | test | restore | keep-temporary.
+    /// Public access for cloud agents (Grok bots): status | start | stop | test | restore | keep-temporary | reauth.
     Tunnel {
         #[arg(default_value = "status")]
         action: String,
@@ -496,9 +496,21 @@ async fn tunnel(action: &str) -> Result<()> {
         "test" | "verify" => "tunnel.verify",
         "restore" => "tunnel.restore",
         "keep-temporary" => "tunnel.dismiss_lost",
-        _ => bail!("use: agentmux tunnel status | start | stop | test | restore | keep-temporary"),
+        "reauth" | "reconnect" => "tunnel.reauth",
+        "upgrade" => "tunnel.upgrade_cloudflared",
+        _ => bail!("use: agentmux tunnel status | start | stop | test | restore | keep-temporary | reauth | upgrade"),
     };
-    let r = control(cmd).await?;
+    let r = if cmd == "tunnel.reauth" {
+        // ngrok needs the new authtoken; Cloudflare opens the browser login if its login expired.
+        let ngrok = control("tunnel.status").await.ok().is_some_and(|s| s["provider"] == "ngrok");
+        let args = if ngrok { json!({"authtoken": read_secret("New ngrok authtoken (input hidden): ")?}) } else { json!({}) };
+        if !ngrok {
+            println!("Reconnecting Cloudflare… (if your Cloudflare login expired, a browser window opens to sign in)");
+        }
+        agentmux_core::daemon::control_request_with(cmd, args).await?
+    } else {
+        control(cmd).await?
+    };
     if cmd == "tunnel.restore" {
         println!("✓ Restored the permanent tunnel {}. Start it with: agentmux tunnel start", r.as_str().unwrap_or(""));
         return Ok(());
