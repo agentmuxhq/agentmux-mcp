@@ -24,6 +24,10 @@ pub struct AskOpts {
     /// answered from the record without a ticket; "status + do it again" gets both. Set for agents'
     /// questions (MCP); the app's own messages always go to the agent.
     pub intent_check: bool,
+    /// A thread note (`notes.rs`): addressed to a thread, not an agent. Its owner may be the asking
+    /// agent itself (another chat of it, in another folder); the caller's own chat binding, current
+    /// product and git snapshot are left alone; one open note per target thread.
+    pub note: bool,
 }
 
 /// Where a question goes: the one decision every new question gets before anything is created.
@@ -554,7 +558,8 @@ impl Core {
         let rt = tokio::runtime::Handle::try_current().map_err(|_| anyhow!("internal error: asking an agent must run inside the async runtime"))?;
         let to = self.resolve_agent(to)?;
         let to = to.as_str();
-        if to == ctx.agent {
+        // A note may go to another chat of the same agent (notes.rs checks it isn't the caller's own thread).
+        if to == ctx.agent && !opts.note {
             bail!("an agent cannot ask itself");
         }
         let then = match then {
@@ -575,12 +580,23 @@ impl Core {
         // inbox-only agent (Claude Desktop, a bot without a webhook) just reads its questions next
         // time it's used, so they queue up there instead of blocking follow-ups.
         let inbox_only = self.vault.providers()?.into_iter().find(|p| p["id"] == to).is_some_and(|p| p["wakeKind"] == "inbox");
-        let open = self.vault.open_tickets_between(&ctx.agent, to)?;
-        if inbox_only && open >= config::MAX_QUEUED {
-            bail!("@{} already has {open} questions waiting in @{to}'s inbox; it reads them the next time it's used. Wait for those first.", ctx.agent);
-        }
-        if !inbox_only && open > 0 {
-            bail!("@{} already has an open question to @{to}; wait for it or use mux_get_reply", ctx.agent);
+        if opts.note {
+            // Notes: one open note per target thread (its agent works through one at a time).
+            if let Some(Pick::Continue { session, .. }) = &preset {
+                if let Some(t) = self.vault.latest_ticket_in(session)? {
+                    if matches!(t["status"].as_str(), Some("pending") | Some("running")) {
+                        bail!("that thread is still working on an earlier message (ticket {}); send this note when it's done", t["id"].as_str().unwrap_or(""));
+                    }
+                }
+            }
+        } else {
+            let open = self.vault.open_tickets_between(&ctx.agent, to)?;
+            if inbox_only && open >= config::MAX_QUEUED {
+                bail!("@{} already has {open} questions waiting in @{to}'s inbox; it reads them the next time it's used. Wait for those first.", ctx.agent);
+            }
+            if !inbox_only && open > 0 {
+                bail!("@{} already has an open question to @{to}; wait for it or use mux_get_reply", ctx.agent);
+            }
         }
         let preset_session = match &preset {
             Some(Pick::Continue { session, .. }) => Some(session.clone()),
@@ -670,16 +686,20 @@ impl Core {
             Pick::Ask { .. } => unreachable!("handled above"),
         };
         // The caller's chat, when its client tells us which one it is (Claude Code via its hook).
+        // A note leaves the caller's chat bound to its own thread.
         let root = context::workspace_root(Path::new(&ctx.cwd));
-        if let Some((key, _)) = self.vault.active_thread(&ctx.agent, &root.to_string_lossy())? {
-            self.vault.bind_thread(&ctx.agent, &key, &sess)?;
+        if !opts.note {
+            if let Some((key, _)) = self.vault.active_thread(&ctx.agent, &root.to_string_lossy())? {
+                self.vault.bind_thread(&ctx.agent, &key, &sess)?;
+            }
         }
         self.vault.add_member(&room, to)?;
 
         // Snapshot the asker's live git state so the peer sees what the caller sees. A product room
-        // can span several folders, so it's the caller's folder, not the room's first one.
+        // can span several folders, so it's the caller's folder, not the room's first one. A note goes
+        // to another product's thread: the caller's diff isn't that room's context.
         let caller_ws = context::workspace_root(Path::new(&ctx.cwd));
-        if caller_ws != config::home() {
+        if caller_ws != config::home() && !opts.note {
             let (_, diff) = context::capture_git(&caller_ws);
             if !diff.is_empty() {
                 self.vault.set_context(&room, "diff", &diff)?;
@@ -689,7 +709,7 @@ impl Core {
         let ticket = self.vault.create_ticket(&sess, &room, &ctx.agent, to, question, hop, then.as_deref(), read_only)?;
         self.vault.record_decision(&ctx.agent, Some(&room), Some(&sess), outcome, reason, &evidence, elapsed(), Some(&ticket), None)?;
         // The product this agent is on now (used when it asks from a non-project folder).
-        if self.vault.is_agent(&ctx.agent) && !pinned {
+        if self.vault.is_agent(&ctx.agent) && !pinned && !opts.note {
             self.vault.set_setting(&format!("agent.{}.room", ctx.agent), &room)?;
         }
         let msg = self.vault.add_message(&sess, &room, &ctx.agent, Some(to), "a2a_request", question, None, Some(&ticket))?;
@@ -1086,6 +1106,11 @@ impl Core {
         self.emit("ticket", json!({"id": ticket_id, "status": status, "from": from, "to": to, "room": room}));
         let _ = self.vault.export_markdown(&room);
         self.notifier(ticket_id).notify_waiters();
+        if matches!(status, "answered" | "failed") {
+            if let Err(e) = self.note_answer_back(ticket_id, status, text) {
+                tracing::warn!("couldn't link the answer to note {ticket_id} back to its thread: {e}");
+            }
+        }
         if matches!(status, "answered" | "failed") && from != to {
             self.wake_asker(ticket_id, &from, &to, status, &body);
         }

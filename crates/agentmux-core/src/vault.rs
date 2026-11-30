@@ -72,6 +72,10 @@ CREATE TABLE IF NOT EXISTS am_effect(
   state TEXT NOT NULL, owner TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, note TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS am_effect_state ON am_effect(state, lease_until);
+CREATE TABLE IF NOT EXISTS am_note(
+  ticket_id TEXT PRIMARY KEY, by_agent TEXT NOT NULL, from_session TEXT, from_room TEXT,
+  to_session TEXT NOT NULL, to_room TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, answered_at TEXT);
+CREATE INDEX IF NOT EXISTS am_note_from ON am_note(from_session);
 CREATE TABLE IF NOT EXISTS am_pending(
   id TEXT PRIMARY KEY, agent TEXT NOT NULL, room_id TEXT NOT NULL, request TEXT NOT NULL, options TEXT NOT NULL,
   route_log_id INTEGER, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, consumed_by TEXT, consumed_at TEXT);
@@ -1258,6 +1262,49 @@ impl Vault {
             params![agent, native_id, cwd, session, now()],
         )?;
         Ok(())
+    }
+
+    /// The agent whose chat is most recently bound to this AgentMux thread: the one a note to the
+    /// thread wakes (thread notes, release 2).
+    pub fn thread_owner(&self, session: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT agent FROM agent_threads WHERE session_id = ?1 ORDER BY last_seen DESC LIMIT 1", params![session], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// A thread note: the ticket that delivers it, and where it came from (for the answer back).
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_create(&self, ticket: &str, by: &str, from_session: Option<&str>, from_room: Option<&str>, to_session: &str, to_room: &str, text: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO am_note(ticket_id, by_agent, from_session, from_room, to_session, to_room, text, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![ticket, by, from_session, from_room, to_session, to_room, text, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn note_for_ticket(&self, ticket: &str) -> Result<Option<Value>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT by_agent, from_session, from_room, to_session, to_room, text, created_at, answered_at FROM am_note WHERE ticket_id = ?1",
+                params![ticket],
+                |r| {
+                    Ok(json!({"ticket": ticket, "by": r.get::<_, String>(0)?, "fromSession": r.get::<_, Option<String>>(1)?, "fromRoom": r.get::<_, Option<String>>(2)?,
+                              "toSession": r.get::<_, String>(3)?, "toRoom": r.get::<_, String>(4)?, "text": r.get::<_, String>(5)?,
+                              "createdAt": r.get::<_, String>(6)?, "answeredAt": r.get::<_, Option<String>>(7)?}))
+                },
+            )
+            .optional()?)
+    }
+
+    /// Marks the note answered once; false when it already was (a repeated finish).
+    pub fn note_answered(&self, ticket: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().execute("UPDATE am_note SET answered_at = ?2 WHERE ticket_id = ?1 AND answered_at IS NULL", params![ticket, now()])? == 1)
     }
 
     /// The agent's own conversation linked to this AgentMux thread (most recent link).

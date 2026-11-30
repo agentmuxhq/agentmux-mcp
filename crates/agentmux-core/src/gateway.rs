@@ -45,7 +45,7 @@ fn token_secret(agent: &str) -> String {
     }
 }
 /// Tools a remote (tunnelled) caller may use.
-pub const REMOTE_TOOLS: &[&str] = &["mux_whoami", "mux_contacts", "mux_register", "mux_inbox", "mux_reply", "mux_updates", "mux_sessions", "mux_search", "mux_brief"];
+pub const REMOTE_TOOLS: &[&str] = &["mux_whoami", "mux_contacts", "mux_register", "mux_inbox", "mux_reply", "mux_updates", "mux_sessions", "mux_search", "mux_brief", "mux_send_note"];
 /// Added for a bot that has been switched on to start conversations.
 pub const ASK_TOOLS: &[&str] = &["mux_ask_peer", "mux_get_reply"];
 /// Per bot: at most this many new questions to other agents per hour.

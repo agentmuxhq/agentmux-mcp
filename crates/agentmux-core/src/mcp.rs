@@ -16,7 +16,9 @@ If mux_ask_peer returns status needs_choice, AgentMux isn't sure which thread th
 then call mux_ask_peer with `choice` (its id) and `pick` (their answer: an option's number or \"new\"); don't repeat the question. \
 When you answer with mux_reply about work you did, add `outcome` (fixed / passed / failed / partial / info) and `verification` \
 (tested with `evidence` of the commands you ran and what passed, or reported): later \"is it fixed?\" questions are then answered from that record without waking you. \
-If AgentMux gave you a thread handle (`wsh_…`) for some work, pass it as `thread` to mux_ask_peer when following up about that work: it goes to exactly that thread.";
+If AgentMux gave you a thread handle (`wsh_…`) for some work, pass it as `thread` to mux_ask_peer when following up about that work: it goes to exactly that thread. \
+When the user asks to send something to another thread (\"send this to the Suchok auth thread and have it prepare a plan\"), use mux_send_note: \
+it wakes that thread's agent in its own conversation with the note as its instruction, and the answer comes back to this thread (mux_updates).";
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": desc,
@@ -60,6 +62,19 @@ pub fn tools() -> Vec<Value> {
                 "request_id": {"type": "string", "description": "Optional idempotency key: sending the same request_id again returns the first result instead of asking twice"}
             }),
             &["to"],
+        ),
+        tool(
+            "mux_send_note",
+            "Send a note to ANOTHER thread (another product, folder or conversation, even another chat of your own agent): its agent is woken in its own conversation with the note as its instruction and does what it says; its answer comes back to this thread as a message and in mux_updates. Returns right away. If it returns needs_choice, show the user the numbered threads and call again with `choice` and `pick`.",
+            json!({
+                "to_thread": {"type": "string", "description": "Which thread: a thread handle (wsh_…), a session id, or a description such as \"Suchok auth\" or \"Apito › schema versioning\" (mux_sessions lists threads)"},
+                "text": {"type": "string", "description": "The note. It is the instruction for that thread's agent, e.g. \"Apito auth now issues apt_ tokens (diff above); prepare a plan to adopt it in Suchok\""},
+                "attachments": {"type": "array", "description": "Images, audio, video or PDFs: [{path} for a file on this Mac, or {data: base64, name, mime}], each with an optional caption", "items": {"type": "object"}},
+                "choice": {"type": "string", "description": "Answering an earlier needs_choice: its `choice` id (pc-…). The note is kept from then; `to_thread` and `text` may be omitted"},
+                "pick": {"type": "string", "description": "With `choice`: the user's answer, an option's number (\"1\", \"2\"…)"},
+                "request_id": {"type": "string", "description": "Optional idempotency key: sending the same request_id again returns the first result instead of sending twice"}
+            }),
+            &[],
         ),
         tool(
             "mux_get_reply",
@@ -398,6 +413,43 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
                 }
             }
             Ok(view)
+        }
+        "mux_send_note" => {
+            let choice = match (arg_str(a, "choice").filter(|c| !c.trim().is_empty()), arg_str(a, "pick").filter(|p| !p.trim().is_empty())) {
+                (Some(c), Some(p)) => Some((c.trim().to_string(), p.trim().to_string())),
+                (Some(_), None) => bail!("`pick` is required with `choice` (an option's number)"),
+                _ => None,
+            };
+            let (ids, desc) = store_attachments(core, ctx, a)?;
+            let text = arg_str(a, "text").unwrap_or("");
+            let req = crate::notes::NoteRequest {
+                to_thread: arg_str(a, "to_thread").unwrap_or("").to_string(),
+                text: if desc.is_empty() { text.to_string() } else { format!("{text}\n{desc}") },
+                attachments: ids,
+                request_id: arg_str(a, "request_id").map(String::from),
+                choice,
+            };
+            match core.handle_note(ctx, req).await? {
+                crate::notes::NoteResult::Choice(mut v) => {
+                    bot_handles(core, ctx, &mut v)?;
+                    Ok(v)
+                }
+                crate::notes::NoteResult::Sent { ticket, session } => {
+                    let t = core.vault.ticket(&ticket)?.ok_or_else(|| anyhow::anyhow!("ticket {ticket} vanished"))?;
+                    let to = t["to"].as_str().unwrap_or("");
+                    let delivery = if core.resumable(to, &session) {
+                        format!("Delivered into @{to}'s own conversation on that thread (resumed).")
+                    } else if let Some(n) = core.inbox_only_note(to) {
+                        n
+                    } else {
+                        format!("@{to} is being woken on that thread.")
+                    };
+                    let mut v = json!({"status": "sent", "ticket": ticket, "thread": core.thread_label(&session), "session": session, "to": to,
+                                       "delivery": delivery, "note": "The answer comes back to this thread as a message and in mux_updates; you don't need to wait for it."});
+                    bot_handles(core, ctx, &mut v)?;
+                    Ok(v)
+                }
+            }
         }
         "mux_ask_all" => ask_all(core, ctx, a).await,
         "mux_attachment" => {

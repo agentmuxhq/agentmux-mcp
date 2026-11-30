@@ -11,6 +11,7 @@ pub mod gateway;
 pub mod handles;
 pub mod intent;
 pub mod mcp;
+pub mod notes;
 pub mod media;
 pub mod memory;
 pub mod providers;

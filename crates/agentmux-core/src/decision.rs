@@ -172,7 +172,7 @@ impl Core {
                 }
             }
         }
-        let opts = AskOpts { topic: topic.map(String::from), new_session: req.new_session, attachments: req.attachments.clone(), evidence: Some(evidence), t0: Some(t0), intent_check: true };
+        let opts = AskOpts { topic: topic.map(String::from), new_session: req.new_session, attachments: req.attachments.clone(), evidence: Some(evidence), t0: Some(t0), intent_check: true, note: false };
         let hint = room_hint.as_deref().or(req.room.as_deref());
         match self.start_ticket_decided(ctx, hint, preset, &req.to, &req.question, req.then.clone(), &opts)? {
             Started::Ticket(t) => Ok(AskResult::Ticket(t)),
