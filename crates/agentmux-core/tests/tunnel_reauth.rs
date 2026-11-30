@@ -124,6 +124,12 @@ exec sleep 300"#
     assert!(!calls.contains("tunnel login"), "{calls}");
     assert!(calls.contains(&format!("tunnel token --cred-file {}.agentmux-new-", creds.display())), "fresh credentials go to a new file first: {calls}");
     assert!(std::fs::read_dir(&cf).unwrap().filter_map(|e| e.ok()).all(|e| !e.file_name().to_string_lossy().contains("agentmux-new")), "no temp file left");
+    // The tunnel never reads ~/.cloudflared/config.yml (another tunnel's credentials there gave a
+    // real "Invalid tunnel secret" on 2026-11-30): AgentMux's own config, and its credentials file by name.
+    let own_cfg = dir.join("home").join("cloudflared.yml");
+    let run = calls.lines().rev().find(|l| l.contains(" run ")).unwrap();
+    assert!(run.contains(&format!("--config {}", own_cfg.display())) && run.contains(&format!("run --cred-file {} ", creds.display())), "{run}");
+    assert!(std::fs::read_to_string(&own_cfg).unwrap().contains("no-autoupdate: true"));
 
     // cloudflared said it's outdated: the status offers the upgrade; upgrading (here `cloudflared
     // update`, as it isn't a Homebrew install) restarts the running tunnel on the new version.
@@ -156,6 +162,21 @@ exec sleep 300"#
     let e = gw.reauth(None).await.unwrap_err().to_string();
     assert!(e.contains("fresh") && e.contains("token"), "{e}");
     v.set_setting("tunnel.cf_mode", "named").unwrap();
+
+    // 4b. Start over (moving to another domain): every Cloudflare tunnel setting and the saved
+    //     last-working setup are forgotten, and the login is moved aside so the next setup signs in fresh.
+    v.set_setting("tunnel.last_good", r#"{"host":"mux.old.example"}"#).unwrap();
+    std::fs::write(&cert, "login").unwrap();
+    gw.cf_start_over().await.unwrap();
+    for k in ["tunnel.cf_mode", "tunnel.cf_tunnel", "tunnel.cf_hostname", "tunnel.last_good"] {
+        assert!(v.setting(k).unwrap().is_none(), "{k} still set");
+    }
+    assert!(!cert.exists() && backups("cert.pem.agentmux-") >= 1, "login moved aside");
+    assert_eq!(gw.status()["state"], "stopped");
+    for (k, val) in [("tunnel.cf_mode", "named"), ("tunnel.cf_tunnel", TUNNEL_ID), ("tunnel.cf_hostname", "mux.example.com")] {
+        v.set_setting(k, val).unwrap();
+    }
+    std::fs::write(&cert, "login").unwrap();
 
     // 5. ngrok with a refused authtoken: needs_reauth at once; reconnecting needs the new token.
     gw.set_provider("ngrok", Some("mux.ngrok-free.app")).unwrap();

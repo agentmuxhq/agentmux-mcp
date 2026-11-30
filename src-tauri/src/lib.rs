@@ -640,6 +640,13 @@ async fn tunnel_cf_switch_domain(state: State<'_, AppState>) -> Result<Value, St
     Ok(tunnel_status(&state))
 }
 
+/// Forget the whole Cloudflare setup and sign out, to set up a different domain from scratch.
+#[tauri::command]
+async fn tunnel_cf_start_over(state: State<'_, AppState>) -> Result<Value, String> {
+    state.gateway.cf_start_over().await.map_err(err)?;
+    Ok(tunnel_status(&state))
+}
+
 /// Put the last working permanent tunnel config back (after it was cleared). Returns its host.
 #[tauri::command]
 async fn tunnel_restore(state: State<'_, AppState>) -> Result<String, String> {
@@ -1074,6 +1081,7 @@ pub fn run() {
             tunnel_upgrade_cloudflared,
             tunnel_cf_create,
             tunnel_cf_switch_domain,
+            tunnel_cf_start_over,
             tunnel_verify,
             gateway_port_holder,
             tunnel_restore,

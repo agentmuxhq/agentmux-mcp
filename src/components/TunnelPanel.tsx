@@ -92,6 +92,24 @@ function CloudflareSetup({
           >
             Switch back to temporary
           </button>
+          <button
+            className={btn}
+            disabled={busy}
+            title="Forget this Cloudflare setup and sign out, to set up another domain from scratch"
+            onClick={async () => {
+              if (
+                await ask({
+                  title: "Start the Cloudflare setup over?",
+                  confirm: "Start over",
+                  danger: true,
+                  message: `The tunnel stops, AgentMux forgets ${gw.cfHostname} and its saved setup, and signs out of Cloudflare. Then set up your domain again: Cloudflare's sign-in page opens and you pick the domain. Grok connectors pointing at ${gw.cfHostname} stop working until a tunnel serves that address again. Nothing is deleted in your Cloudflare account.`,
+                })
+              )
+                run(api.cfStartOver);
+            }}
+          >
+            Start over
+          </button>
         </div>
         {check && (
           <div className={check.ok ? "text-emerald-300" : "text-red-300"}>

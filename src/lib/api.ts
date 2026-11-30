@@ -478,6 +478,7 @@ export const api = {
   portHolder: () => call<PortHolder | null>("gateway_port_holder"),
   takeOverPort: () => call<string>("gateway_take_over_port"),
   cfReset: () => call<Gateway>("tunnel_cf_reset"),
+  cfStartOver: () => call<Gateway>("tunnel_cf_start_over"),
   ngrokSetup: (authtoken: string | null, domain: string | null) =>
     call<Gateway>("tunnel_ngrok_setup", { authtoken, domain }),
   setAutostart: (on: boolean) => call<Gateway>("tunnel_set_autostart", { on }),

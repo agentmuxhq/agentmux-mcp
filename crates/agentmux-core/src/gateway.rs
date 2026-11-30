@@ -63,6 +63,19 @@ fn metrics_port(port: u16) -> u16 {
     port.wrapping_add(20000)
 }
 
+/// The config file every AgentMux-started cloudflared tunnel runs with, so the user's own
+/// ~/.cloudflared/config.yml (another tunnel's credentials, ingress rules) never applies.
+/// cloudflared rejects an empty file, so it holds one harmless setting.
+fn cloudflared_own_config() -> Result<std::path::PathBuf> {
+    let p = crate::config::home().join("cloudflared.yml");
+    let body = "# Written by AgentMux; it keeps ~/.cloudflared/config.yml out of AgentMux's tunnel.\nno-autoupdate: true\n";
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(body) {
+        std::fs::create_dir_all(p.parent().unwrap_or(std::path::Path::new(".")))?;
+        std::fs::write(&p, body)?;
+    }
+    Ok(p)
+}
+
 /// First pid whose command line matches `pattern` (pgrep -f).
 fn find_pid(pattern: &str) -> Option<u32> {
     let out = std::process::Command::new("pgrep").args(["-f", pattern]).output().ok()?;
@@ -736,6 +749,26 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
         Ok(())
     }
 
+    /// Start the Cloudflare setup over (e.g. moving to another domain): stop the tunnel, forget every
+    /// Cloudflare tunnel setting including the saved "last working" setup, and sign out of Cloudflare
+    /// (the login file is kept as a backup) so the next setup opens the sign-in page and its domain
+    /// picker fresh. Tunnels, credentials files and DNS records stay in the Cloudflare account.
+    pub async fn cf_start_over(&self) -> Result<()> {
+        self.stop().await;
+        self.cf_reset()?;
+        let v = &self.core.vault;
+        v.del_setting(LAST_GOOD)?;
+        v.del_setting(LOST_DISMISSED)?;
+        let cert = Self::cf_cert();
+        if cert.exists() {
+            let bak = cert.with_file_name(format!("cert.pem.agentmux-{}.bak", chrono::Utc::now().format("%Y%m%d%H%M%S")));
+            std::fs::rename(&cert, &bak)?;
+        }
+        self.clear_error();
+        self.emit();
+        Ok(())
+    }
+
     // ───────── permanent tunnels: ngrok ─────────
 
     /// Store the ngrok authtoken (keychain) and/or the reserved domain.
@@ -873,12 +906,20 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
             }
         } else {
             // A fixed metrics port lets a relaunched app find this tunnel again (see `adopt`).
-            cmd.args(["tunnel", "--no-autoupdate", "--metrics", &metrics]);
+            // AgentMux's own (near-empty) config file: without `--config`, cloudflared reads
+            // ~/.cloudflared/config.yml, which belongs to whatever else runs on this Mac. Its
+            // `credentials-file` / `tunnel` / `ingress` then override ours, and Cloudflare answers
+            // "Invalid tunnel secret" for a tunnel whose credentials are fine.
+            let own_cfg = cloudflared_own_config()?;
+            let own_cfg = own_cfg.to_string_lossy().to_string();
+            cmd.args(["tunnel", "--no-autoupdate", "--config", &own_cfg, "--metrics", &metrics]);
             let host = self.setting("tunnel.cf_hostname");
             match (self.cf_mode().as_str(), host) {
                 ("named", Some(h)) => {
                     let id = self.setting("tunnel.cf_tunnel").ok_or_else(|| anyhow!("no Cloudflare tunnel configured; set it up again"))?;
-                    cmd.args(["run", "--url", &local, &id]);
+                    let cred = Self::cf_cert().with_file_name(format!("{id}.json"));
+                    let cred = cred.to_string_lossy().to_string();
+                    cmd.args(["run", "--cred-file", &cred, "--url", &local, &id]);
                     known = Some(format!("https://{h}"));
                 }
                 ("token", Some(h)) => {
