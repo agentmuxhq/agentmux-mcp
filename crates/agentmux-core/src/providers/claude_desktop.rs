@@ -31,7 +31,14 @@ impl Provider for ClaudeDesktop {
         }
     }
     fn caps(&self) -> Capabilities {
-        Capabilities { multi_instance: false, remote_access: false, wake: "inbox", context_hook: false }
+        Capabilities {
+            multi_instance: false,
+            remote_access: false,
+            wake: "inbox",
+            context_hook: false,
+            default_connection: "inbox",
+            supported_connections: &["inbox"],
+        }
     }
     fn detect(&self) -> (bool, String) {
         let app = std::path::Path::new("/Applications/Claude.app").exists() || config_path().parent().map(|p| p.exists()).unwrap_or(false);

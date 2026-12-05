@@ -12,7 +12,10 @@ async fn a_bot_asking_back_stays_in_the_conversation() {
     let home = ws.parent().unwrap().join("agentmux-home");
     std::fs::create_dir_all(&home).unwrap();
     // SAFETY: only test in this binary. Bots' requests carry AgentMux's own folder as their cwd.
-    unsafe { std::env::set_var("AGENTMUX_HOME", &home) };
+    unsafe {
+        std::env::set_var("AGENTMUX_HOME", &home);
+        std::env::set_var("AGENTMUX_SKIP_PREFLIGHT_PING", "1");
+    };
     let v = &core.vault;
     let bot = v.add_bot("Animator Grok Bot").unwrap();
     let root = std::path::PathBuf::from("/"); // Claude Desktop runs from /

@@ -25,6 +25,14 @@ pub struct Checkout {
     pub env: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct CheckoutRecord {
+    pub repo: PathBuf,
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_oid: Option<String>,
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
     if !out.status.success() {
@@ -95,6 +103,8 @@ pub fn prepare(v: &Vault, session: &str, workspace: &str, ticket: &str, lease_se
             (path, branch)
         }
     };
+    // Populate any initialized submodules inside a superproject worktree so monorepo edits & diffs work.
+    ensure_submodule_worktrees(v, &repo, &path, &branch, session);
     // One writer at a time.
     let p = path.to_string_lossy().to_string();
     let now = crate::vault::now();
@@ -115,6 +125,64 @@ pub fn prepare(v: &Vault, session: &str, workspace: &str, ticket: &str, lease_se
         ("GIT_CONFIG_VALUE_0".to_string(), hooks.to_string_lossy().to_string()),
     ];
     Ok(Some(Checkout { path, branch, env }))
+}
+
+/// For a superproject repository with submodules, create linked `git worktree` checkouts inside
+/// `super_wt/<subpath>` for every submodule that is populated in `super_repo/<subpath>`, and
+/// register each in `am_checkout` so `worktree_diff` / `Changes` reviews across all submodules.
+fn ensure_submodule_worktrees(v: &Vault, super_repo: &Path, super_wt: &Path, branch: &str, session: &str) {
+    let Ok(raw) = git(super_repo, &["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]) else {
+        return;
+    };
+    for line in raw.lines() {
+        let Some(sub_rel) = line.split_whitespace().nth(1) else { continue };
+        let sub_rel = sub_rel.trim();
+        if sub_rel.is_empty() || sub_rel.contains("..") {
+            continue;
+        }
+        let sub_src = super_repo.join(sub_rel);
+        if !sub_src.join(".git").exists() {
+            continue;
+        }
+        let sub_wt = super_wt.join(sub_rel);
+        if sub_wt.join(".git").exists() {
+            // Ensure it is still recorded in am_checkout
+            if let (Ok(base), Ok(canon_src)) = (git(&sub_src, &["rev-parse", "HEAD"]), std::fs::canonicalize(&sub_src)) {
+                let _ = v.conn().execute(
+                    "INSERT OR IGNORE INTO am_checkout(session_id, repo, path, branch, base_oid, created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![session, canon_src.to_string_lossy().to_string(), sub_wt.to_string_lossy().to_string(), branch, base, crate::vault::now()],
+                );
+            }
+            continue;
+        }
+        // Only replace an empty placeholder directory created by the superproject checkout.
+        if sub_wt.is_dir() {
+            let is_empty = std::fs::read_dir(&sub_wt).map(|mut d| d.next().is_none()).unwrap_or(false);
+            if !is_empty {
+                continue;
+            }
+            let _ = std::fs::remove_dir(&sub_wt);
+        }
+        if let Some(parent) = sub_wt.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(base) = git(&sub_src, &["rev-parse", "HEAD"]) else { continue };
+        let wt_s = sub_wt.to_string_lossy().to_string();
+        let has_branch = git(&sub_src, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
+        let ok = if has_branch {
+            git(&sub_src, &["worktree", "add", &wt_s, branch]).is_ok()
+                || git(&sub_src, &["worktree", "add", "--detach", &wt_s, "HEAD"]).is_ok()
+        } else {
+            git(&sub_src, &["worktree", "add", "-b", branch, &wt_s, "HEAD"]).is_ok()
+        };
+        if ok {
+            let src_s = std::fs::canonicalize(&sub_src).unwrap_or(sub_src).to_string_lossy().to_string();
+            let _ = v.conn().execute(
+                "INSERT OR REPLACE INTO am_checkout(session_id, repo, path, branch, base_oid, created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![session, src_s, wt_s, branch, base, crate::vault::now()],
+            );
+        }
+    }
 }
 
 /// Release the lease and say what the run changed (`git status --porcelain` paths).
@@ -152,6 +220,36 @@ pub fn for_session(v: &Vault, session: &str) -> Result<Option<(String, String)>>
         .query_row("SELECT path, branch FROM am_checkout WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(|e| anyhow!(e))
+}
+
+/// Every active git worktree belonging to `session` (supports multi-repo / monorepo threads).
+pub fn all_for_session(v: &Vault, session: &str) -> Result<Vec<CheckoutRecord>> {
+    ensure_tables(v)?;
+    let c = v.conn();
+    let mut st = c.prepare(
+        "SELECT repo, path, branch, base_oid FROM am_checkout WHERE session_id = ?1 ORDER BY created_at DESC",
+    )?;
+    let rows = st
+        .query_map(params![session], |r| {
+            Ok(CheckoutRecord {
+                repo: PathBuf::from(r.get::<_, String>(0)?),
+                path: PathBuf::from(r.get::<_, String>(1)?),
+                branch: r.get(2)?,
+                base_oid: r.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().filter(|r| r.path.is_dir()).collect())
+}
+
+/// Ticket ID currently holding a write lease on `worktree`, if any unexpired lease exists.
+pub fn active_lease(v: &Vault, worktree: &Path) -> Result<Option<String>> {
+    ensure_tables(v)?;
+    let p = worktree.to_string_lossy().to_string();
+    let now = crate::vault::now();
+    let c = v.conn();
+    c.execute("DELETE FROM am_lease WHERE path = ?1 AND until < ?2", params![p, now])?;
+    Ok(c.query_row("SELECT ticket_id FROM am_lease WHERE path = ?1", params![p], |r| r.get(0)).optional()?)
 }
 
 /// Run the project's check (`.agentmux/check` in the developer's checkout, not the worktree the agent

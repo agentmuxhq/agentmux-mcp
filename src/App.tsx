@@ -2,10 +2,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Cpu,
+  FileDiff,
   FileText,
   Pencil,
   FolderGit2,
   GitBranch,
+  MessageSquare,
   Plus,
   RefreshCw,
   Search,
@@ -22,14 +29,18 @@ import {
   inTauri,
   isGrok,
   providerState,
+  type AgentModels,
   type Detect,
   onMuxEvent,
   setKnownProviders,
   type Message,
   type MuxEvent,
   type Overview,
+  type ProviderHealth,
   type Room,
+  type ThreadDiff,
   type ThreadHit,
+  type ThreadPlan,
 } from "./lib/api";
 import { Avatar, Badge, Dot, btn, btnPrimary } from "./components/ui";
 import ConnectModal from "./components/ConnectModal";
@@ -47,44 +58,36 @@ import {
 } from "./components/Attachments";
 import { UpdateRow } from "./components/UpdateControls";
 import PublicAccessCard from "./components/PublicAccessCard";
+import ProviderUsageCard from "./components/ProviderUsageCard";
+import type { SubmitUiActionFn } from "./components/OpenUIBlock";
 import SettingsModal from "./components/SettingsModal";
+import ChangesView from "./components/ChangesView";
+import PlansView from "./components/PlansView";
+import PlanQuestionsCard from "./components/PlanQuestionsCard";
+import { AgentPicker, ModelPicker } from "./components/ComposerPickers";
 import { DialogHost, ask, promptText } from "./components/Dialogs";
 
 type RightTab = "details" | "memory" | "context" | "status";
+type CenterTab = "chat" | "changes" | "plans";
 type Reply = { status: string; text: string };
 
-/** Room members first, then everyone else. */
-function AgentOptions({
-  ov,
-  members,
-  exclude,
+function MessageRow({
+  m,
+  sessionId,
+  linkedPlan,
+  onPlanUpdated,
+  onOpenPlans,
+  onSubmitUiAction,
+  onUiStateChanged,
 }: {
-  ov: Overview;
-  members: string[];
-  exclude?: string;
+  m: Message;
+  sessionId?: string | null;
+  linkedPlan?: ThreadPlan;
+  onPlanUpdated?: () => void;
+  onOpenPlans?: () => void;
+  onSubmitUiAction?: SubmitUiActionFn;
+  onUiStateChanged?: () => void;
 }) {
-  const all = ov.providers.map((p) => p.id).filter((id) => id !== exclude);
-  const inRoom = all.filter((id) => members.includes(id));
-  const rest = all.filter((id) => !members.includes(id));
-  const opt = (id: string) => (
-    <option key={id} value={id}>
-      {agentMeta(id).handle}
-    </option>
-  );
-  return (
-    <>
-      {inRoom.map(opt)}
-      {rest.length > 0 &&
-        (inRoom.length > 0 ? (
-          <optgroup label="Not in this room yet">{rest.map(opt)}</optgroup>
-        ) : (
-          rest.map(opt)
-        ))}
-    </>
-  );
-}
-
-function MessageRow({ m }: { m: Message }) {
   const system = m.sender === "agentmux";
   // AgentMux's own lines are either a failed answer or a notice (rename, merge, guard).
   const failed =
@@ -103,6 +106,13 @@ function MessageRow({ m }: { m: Message }) {
           <span className="text-zinc-600">{clock(m.createdAt)}</span>
           {m.type === "a2a_request" && <Badge>ask</Badge>}
           {m.type === "a2a_reply" && <Badge tone="green">reply</Badge>}
+          {m.model && (
+            <Badge>
+              <span className="inline-flex items-center gap-1 font-mono normal-case">
+                <Cpu size={9} /> {m.model.replace("@", " · ")}
+              </span>
+            </Badge>
+          )}
           {system &&
             (failed ? (
               <Badge tone="red">error</Badge>
@@ -120,11 +130,26 @@ function MessageRow({ m }: { m: Message }) {
           <Markdown
             text={m.text}
             className="mt-1 text-[13px] leading-relaxed text-zinc-200"
+            message={m}
+            sessionId={sessionId}
+            onSubmitUiAction={onSubmitUiAction}
+            onUiStateChanged={onUiStateChanged}
           />
         )}
         {m.attachments && m.attachments.length > 0 && (
           <AttachmentList items={m.attachments} />
         )}
+        {linkedPlan &&
+          linkedPlan.questions?.some((q) => q.status === "pending") && (
+            <div className="mt-2.5">
+              <PlanQuestionsCard
+                plan={linkedPlan}
+                compact
+                onUpdated={onPlanUpdated}
+                onOpenPlan={onOpenPlans}
+              />
+            </div>
+          )}
         {m.codeBlock && (
           <pre className="mt-2 select-text overflow-x-auto rounded-md border border-white/10 bg-black/40 p-3 font-mono text-[11px] text-zinc-300">
             {m.codeBlock}
@@ -167,17 +192,36 @@ export default function App() {
   const [ov, setOv] = useState<Overview | null>(null);
   // Whether AgentMux is registered in each agent's config. Shells out, so: on load, every minute, and after Connect changes.
   const [detect, setDetect] = useState<Record<string, Detect>>({});
+  const [health, setHealth] = useState<Record<string, ProviderHealth>>({});
+  const [pinging, setPinging] = useState(false);
+  const [providersOpen, setProvidersOpen] = useState(false);
   const loadDetect = useCallback(() => {
     api
       .detect()
       .then((d) => setDetect(Object.fromEntries(d.map((x) => [x.agent, x]))))
       .catch(() => {});
   }, []);
+  const loadHealth = useCallback((refresh = false) => {
+    if (refresh) setPinging(true);
+    api
+      .providerHealth(undefined, refresh)
+      .then((hs) =>
+        setHealth(Object.fromEntries(hs.map((x) => [x.agent, x]))),
+      )
+      .catch(() => {})
+      .finally(() => {
+        if (refresh) setPinging(false);
+      });
+  }, []);
   useEffect(() => {
     loadDetect();
-    const t = setInterval(loadDetect, 60_000);
+    loadHealth(false);
+    const t = setInterval(() => {
+      loadDetect();
+      loadHealth(false);
+    }, 60_000);
     return () => clearInterval(t);
-  }, [loadDetect]);
+  }, [loadDetect, loadHealth]);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -187,6 +231,16 @@ export default function App() {
   const [replies, setReplies] = useState<Record<string, Reply>>({});
   const [log, setLog] = useState<MuxEvent[]>([]);
   const [rightTab, setRightTab] = useState<RightTab>("status");
+  const [centerTab, setCenterTab] = useState<CenterTab>("chat");
+  const [threadDiff, setThreadDiff] = useState<ThreadDiff | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [plans, setPlans] = useState<ThreadPlan[]>([]);
+  const [plansLoading, setPlansLoading] = useState(false);
+  const [planMode, setPlanMode] = useState(false);
+  const [copiedHandoff, setCopiedHandoff] = useState(false);
+  const [modelsCache, setModelsCache] = useState<Record<string, AgentModels>>({});
+  const [selectedModels, setSelectedModels] = useState<Record<string, string>>({});
+  const [modelsLoading, setModelsLoading] = useState(false);
   const [showConnect, setShowConnect] = useState(false);
   const [showSettings, setShowSettings] = useState<
     false | "daemon" | "access" | "sync"
@@ -247,6 +301,40 @@ export default function App() {
     }
   }, []);
 
+  const loadDiff = useCallback(async () => {
+    const sid = sessionRef.current;
+    if (!sid || !inTauri()) {
+      setThreadDiff(null);
+      return;
+    }
+    setDiffLoading(true);
+    try {
+      const d = await api.threadDiff(sid);
+      if (sessionRef.current === sid) setThreadDiff(d);
+    } catch {
+      // Thread may have no worktree yet.
+    } finally {
+      setDiffLoading(false);
+    }
+  }, []);
+
+  const loadPlans = useCallback(async () => {
+    const sid = sessionRef.current;
+    if (!sid || !inTauri()) {
+      setPlans([]);
+      return;
+    }
+    setPlansLoading(true);
+    try {
+      const list = await api.listThreadPlans(sid);
+      if (sessionRef.current === sid) setPlans(list);
+    } catch {
+      if (sessionRef.current === sid) setPlans([]);
+    } finally {
+      setPlansLoading(false);
+    }
+  }, []);
+
   // Poll as a safety net (an external daemon doesn't emit events into this window).
   useEffect(() => {
     if (!inTauri()) return;
@@ -285,6 +373,27 @@ export default function App() {
           else delete n[d.id];
           return n;
         });
+        if (d.status === "answered" || d.status === "failed") loadDiff();
+      }
+      if (e.kind === "health") {
+        const h = e.data as ProviderHealth;
+        if (h?.agent) {
+          setHealth((prev) => ({ ...prev, [h.agent]: h }));
+        }
+      }
+      if (e.kind === "ticket") {
+        loadHealth(false);
+      }
+      if (e.kind === "ui_state") {
+        loadMessages();
+      }
+      if (e.kind === "context") {
+        loadDiff();
+      }
+      if (e.kind === "plan") {
+        if (!e.data?.sessionId || e.data.sessionId === sessionRef.current) {
+          loadPlans();
+        }
       }
       if (e.kind === "message") {
         const d = e.data;
@@ -302,7 +411,7 @@ export default function App() {
       refresh();
     }).then((u) => (un = u));
     return () => un?.();
-  }, [refresh, loadMessages]);
+  }, [refresh, loadMessages, loadDiff, loadPlans]);
 
   // The menu bar asks the window to open a screen.
   useEffect(() => {
@@ -323,10 +432,13 @@ export default function App() {
   const latestSession = room?.sessions[0]?.id ?? null;
   useEffect(() => {
     setSessionId(latestSession);
+    setCenterTab("chat");
   }, [roomId, latestSession]);
   useEffect(() => {
     loadMessages();
-  }, [sessionId, loadMessages]);
+    loadDiff();
+    loadPlans();
+  }, [sessionId, loadMessages, loadDiff, loadPlans]);
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length]);
@@ -368,6 +480,30 @@ export default function App() {
       .catch(() => {});
   }, [rightTab, roomId, sessionId]);
 
+  const loadModels = useCallback(async (agent: string, force = false) => {
+    if (!agent || agent === "__all__" || !inTauri()) return;
+    if (!force && modelsCache[agent]) return;
+    setModelsLoading(true);
+    try {
+      const [res] = await Promise.all([
+        api.agentModels(agent),
+        new Promise((r) => setTimeout(r, force ? 400 : 0)),
+      ]);
+      setModelsCache((prev) => ({ ...prev, [agent]: res }));
+    } catch {
+      // Ignore transient errors
+    } finally {
+      setModelsLoading(false);
+    }
+  }, [modelsCache]);
+
+  useEffect(() => {
+    loadModels(to);
+  }, [to, loadModels]);
+
+  const activeModels = to !== "__all__" ? modelsCache[to] : undefined;
+  const currentModel = to !== "__all__" ? (selectedModels[to] ?? "") : "";
+
   const send = async () => {
     if (!room || !text.trim() || sending) return;
     setSending(true);
@@ -380,7 +516,16 @@ export default function App() {
         if (failed.length)
           setError(failed.map((r) => `@${r.to}: ${r.error}`).join("\n"));
       } else {
-        await api.send(room.id, sessionId, to, text.trim(), then, files);
+        await api.send(
+          room.id,
+          sessionId,
+          to,
+          text.trim(),
+          then,
+          files,
+          currentModel || null,
+          planMode,
+        );
       }
       setText("");
       setFiles([]);
@@ -473,72 +618,124 @@ export default function App() {
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="max-h-[45%] shrink-0 overflow-y-auto px-2 pb-2">
+          <div
+            className={`shrink-0 px-2 ${providersOpen ? "max-h-[45%] overflow-y-auto pb-2" : "pb-1"}`}
+          >
             <div className="sticky top-0 z-10 -mx-2 mb-1 flex items-center justify-between bg-[#121212] px-4 pb-1 pt-1">
-              <span className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
-                Providers
-              </span>
               <button
-                onClick={() => (setConnectInit({}), setShowConnect(true))}
-                className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
-                title="Connect a provider"
+                type="button"
+                data-testid="providers-toggle"
+                onClick={() => setProvidersOpen((o) => !o)}
+                className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left text-[11px] font-semibold uppercase tracking-wide text-zinc-500 hover:text-zinc-300"
+                title={providersOpen ? "Collapse providers" : "Expand providers"}
               >
-                <Plus size={14} />
+                {providersOpen ? (
+                  <ChevronDown size={12} className="shrink-0" />
+                ) : (
+                  <ChevronRight size={12} className="shrink-0" />
+                )}
+                <span>Providers</span>
+                {!providersOpen && (
+                  <span className="ml-1 flex items-center gap-1 font-mono text-[10px] font-normal text-zinc-500">
+                    <span>
+                      {
+                        ov.providers.filter(
+                          (p) =>
+                            providerState(
+                              p.id,
+                              !!p.connectedAt,
+                              detect[p.id],
+                              health[p.id],
+                            ).on,
+                        ).length
+                      }
+                      /{ov.providers.length}
+                    </span>
+                  </span>
+                )}
               </button>
-            </div>
-            {ov.providers.map((p) => {
-              const st = providerState(p.id, !!p.connectedAt, detect[p.id]);
-              return (
+              <div className="flex items-center gap-0.5">
                 <button
-                  key={p.id}
+                  onClick={() => loadHealth(true)}
+                  disabled={pinging}
+                  className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                  title="Ping all providers"
+                >
+                  <RefreshCw size={12} className={pinging ? "animate-spin" : ""} />
+                </button>
+                <button
+                  onClick={() => (setConnectInit({}), setShowConnect(true))}
+                  className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+                  title="Connect a provider"
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+            </div>
+            {providersOpen && (
+              <>
+                {ov.providers.map((p) => {
+                  const h = health[p.id];
+                  const st = providerState(p.id, !!p.connectedAt, detect[p.id], h);
+                  return (
+                    <button
+                      key={p.id}
+                      data-testid={`provider-row-${p.id}`}
+                      onClick={() => (
+                        setConnectInit({ agent: p.id, scope: "edit" }),
+                        setShowConnect(true)
+                      )}
+                      title={h?.detail || st.label}
+                      className="group flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-white/5"
+                    >
+                      <Avatar id={p.id} size={26} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1">
+                          <span className="truncate text-[13px] font-medium">
+                            {agentMeta(p.id).name}
+                          </span>
+                          <span
+                            role="button"
+                            title="Rename"
+                            className="hidden rounded p-0.5 text-zinc-500 hover:bg-white/10 hover:text-white group-hover:inline-flex"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              renameProvider(p.id);
+                            }}
+                          >
+                            <Pencil size={11} />
+                          </span>
+                        </div>
+                        <div className="truncate text-[11px] text-zinc-500">
+                          {st.tone === "red"
+                            ? h?.detail || st.label
+                            : st.tone === "amber"
+                              ? st.label
+                              : st.on
+                                ? p.description || `seen ${ago(p.lastSeen)}`
+                                : isGrok(p.id) && !p.registered
+                                  ? "not connected · Grok Bot"
+                                  : st.label}
+                        </div>
+                      </div>
+                      <Dot on={st.on} pulse={st.pulse} tone={st.tone} />
+                    </button>
+                  );
+                })}
+                <button
                   onClick={() => (
-                    setConnectInit({ agent: p.id, scope: "edit" }),
+                    setConnectInit({ agent: "grok", scope: "add" }),
                     setShowConnect(true)
                   )}
-                  className="group flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-white/5"
+                  className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12px] text-zinc-500 hover:bg-white/5 hover:text-zinc-300"
                 >
-                  <Avatar id={p.id} size={26} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1">
-                      <span className="truncate text-[13px] font-medium">
-                        {agentMeta(p.id).name}
-                      </span>
-                      <span
-                        role="button"
-                        title="Rename"
-                        className="hidden rounded p-0.5 text-zinc-500 hover:bg-white/10 hover:text-white group-hover:inline-flex"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          renameProvider(p.id);
-                        }}
-                      >
-                        <Pencil size={11} />
-                      </span>
-                    </div>
-                    <div className="truncate text-[11px] text-zinc-500">
-                      {st.on
-                        ? p.description || `seen ${ago(p.lastSeen)}`
-                        : isGrok(p.id) && !p.registered
-                          ? "not connected · Grok Bot"
-                          : st.label}
-                    </div>
-                  </div>
-                  <Dot on={st.on} pulse={st.pulse} />
+                  <span className="flex h-[26px] w-[26px] items-center justify-center rounded-full border border-dashed border-white/20">
+                    <Plus size={12} />
+                  </span>
+                  Add Grok bot
                 </button>
-              );
-            })}
-            <button
-              onClick={() => (
-                setConnectInit({ agent: "grok", scope: "add" }),
-                setShowConnect(true)
-              )}
-              className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12px] text-zinc-500 hover:bg-white/5 hover:text-zinc-300"
-            >
-              <span className="flex h-[26px] w-[26px] items-center justify-center rounded-full border border-dashed border-white/20">
-                <Plus size={12} />
-              </span>
-              Add Grok bot
-            </button>
+              </>
+            )}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto border-t border-white/5 px-2">
             <div className="sticky top-0 z-10 -mx-2 mb-1 flex items-center justify-between bg-[#121212] px-4 pb-1 pt-3">
@@ -724,29 +921,97 @@ export default function App() {
         </div>
 
         {room && room.sessions.length > 0 && (
-          <div className="flex gap-1 overflow-x-auto border-b border-white/10 px-4 py-2">
-            {room.sessions.map((s) => (
-              <button
-                key={s.id}
-                onClick={() => setSessionId(s.id)}
-                className={`shrink-0 rounded-md px-3 py-1 text-xs ${s.id === sessionId ? "bg-white/10 text-white" : "text-zinc-500 hover:bg-white/5"}`}
-              >
-                <EditableTitle
-                  value={s.title}
-                  title="Double-click to rename. The name is also the topic agents use to find this session"
-                  onSave={(t) =>
-                    api
-                      .renameSession(s.id, t)
-                      .then(refresh)
-                      .catch((e) => setError(String(e)))
-                  }
-                />
-              </button>
-            ))}
+          <div className="flex items-center gap-1 border-b border-white/10 px-4 py-2">
+            <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+              {room.sessions.map((s) => (
+                <button
+                  key={s.id}
+                  onClick={() => setSessionId(s.id)}
+                  className={`shrink-0 rounded-md px-3 py-1 text-xs ${s.id === sessionId ? "bg-white/10 text-white" : "text-zinc-500 hover:bg-white/5"}`}
+                >
+                  <EditableTitle
+                    value={s.title}
+                    title="Double-click to rename. The name is also the topic agents use to find this session"
+                    onSave={(t) =>
+                      api
+                        .renameSession(s.id, t)
+                        .then(refresh)
+                        .catch((e) => setError(String(e)))
+                    }
+                  />
+                </button>
+              ))}
+            </div>
+            {sessionId && (
+              <div className="ml-2 flex shrink-0 items-center gap-1.5">
+                <div className="flex rounded-md border border-white/10 bg-black/30 p-0.5 text-[11px]">
+                  <button
+                    onClick={() => setCenterTab("chat")}
+                    className={`flex items-center gap-1 rounded px-2 py-0.5 ${centerTab === "chat" ? "bg-white/10 text-white" : "text-zinc-500 hover:text-zinc-300"}`}
+                  >
+                    <MessageSquare size={11} /> Chat
+                  </button>
+                  <button
+                    onClick={() => {
+                      setCenterTab("changes");
+                      loadDiff();
+                    }}
+                    className={`flex items-center gap-1 rounded px-2 py-0.5 ${centerTab === "changes" ? "bg-white/10 text-white" : "text-zinc-500 hover:text-zinc-300"}`}
+                  >
+                    <FileDiff size={11} /> Changes
+                    {(threadDiff?.totalFiles ?? 0) > 0 && (
+                      <span className="rounded bg-amber-500/20 px-1 font-mono text-[10px] text-amber-300">
+                        {threadDiff?.totalFiles}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    data-testid="tab-plans"
+                    onClick={() => {
+                      setCenterTab("plans");
+                      loadPlans();
+                    }}
+                    className={`flex items-center gap-1 rounded px-2 py-0.5 ${centerTab === "plans" ? "bg-white/10 text-white" : "text-zinc-500 hover:text-zinc-300"}`}
+                  >
+                    <FileText size={11} /> Plans
+                    {plans.length > 0 && (
+                      <span className="rounded bg-sky-500/20 px-1 font-mono text-[10px] text-sky-300">
+                        {plans.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                <button
+                  className={btn}
+                  title="Copy <=4KB handoff brief to paste into ChatGPT web, Claude Desktop, or any new agent"
+                  onClick={async () => {
+                    if (!sessionId) return;
+                    try {
+                      const brief = await api.handoffBrief(sessionId, to);
+                      await navigator.clipboard.writeText(brief);
+                      setCopiedHandoff(true);
+                      setTimeout(() => setCopiedHandoff(false), 1800);
+                    } catch (e) {
+                      setError(String(e));
+                    }
+                  }}
+                >
+                  {copiedHandoff ? (
+                    <>
+                      <Check size={11} className="text-emerald-400" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={11} /> Copy Handoff
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className={`min-h-0 flex-1 ${centerTab === "plans" ? "overflow-hidden" : "overflow-y-auto"}`}>
           {hits ? (
             <div className="p-6">
               <div className="mb-3 text-xs text-zinc-500">
@@ -814,12 +1079,76 @@ export default function App() {
                 </button>
               </div>
             </div>
+          ) : centerTab === "changes" && sessionId ? (
+            <ChangesView
+              sessionId={sessionId}
+              diff={threadDiff}
+              loading={diffLoading}
+              onRefresh={loadDiff}
+              onDiffChange={(next) => setThreadDiff(next)}
+            />
+          ) : centerTab === "plans" && sessionId ? (
+            <PlansView
+              ov={ov}
+              roomId={room.id}
+              roomMembers={room.participants}
+              hasGit={Boolean(room.workspacePath)}
+              allowEdits={Boolean(room.allowEdits)}
+              sessionId={sessionId}
+              plans={plans}
+              loading={plansLoading}
+              modelsCache={modelsCache}
+              onLoadModels={loadModels}
+              onRefresh={() => {
+                loadPlans();
+                refresh();
+              }}
+              onExecuted={() => setCenterTab("chat")}
+            />
           ) : messages.length === 0 ? (
             <Starter ov={ov} room={room} onPick={(id) => setTo(id)} />
           ) : (
             <>
               {messages.map((m) => (
-                <MessageRow key={m.id} m={m} />
+                <MessageRow
+                  key={m.id}
+                  m={m}
+                  sessionId={sessionId}
+                  linkedPlan={plans.find(
+                    (p) =>
+                      Boolean(m.ticketId) &&
+                      p.activeTicketId === m.ticketId &&
+                      m.type === "a2a_reply",
+                  )}
+                  onPlanUpdated={() => {
+                    loadPlans();
+                    loadMessages();
+                  }}
+                  onOpenPlans={() => setCenterTab("plans")}
+                  onUiStateChanged={loadMessages}
+                  onSubmitUiAction={async ({
+                    message,
+                    actionName,
+                    summary,
+                    formState,
+                  }) => {
+                    if (!room) throw new Error("No active room");
+                    const targetAgent =
+                      message.sender !== "user" && message.sender !== "agentmux"
+                        ? message.sender
+                        : to;
+                    const payload = JSON.stringify(formState ?? {}, null, 2);
+                    const promptText = `[Approved via AgentMux OpenUI]\nAction: ${actionName}\nSummary: ${summary}\nEdited values:\n\`\`\`json\n${payload}\n\`\`\`\nExecute this approved action now using these exact edited values and confirm the result.`;
+                    const tid = await api.send(
+                      room.id,
+                      sessionId,
+                      targetAgent,
+                      promptText,
+                    );
+                    refresh();
+                    return tid;
+                  }}
+                />
               ))}
               <div ref={endRef} />
             </>
@@ -831,7 +1160,7 @@ export default function App() {
           <div className="border-t border-white/10 px-6 py-2 text-xs text-amber-300">
             {myRunning.map(([id, t]) => (
               <div key={id} className="flex items-center gap-2">
-                <Dot on={false} pulse />
+                <Dot on={false} pulse tone="amber" />
                 {ov.providers.find((x) => x.id === t.to)?.wakeKind ===
                 "inbox" ? (
                   <>
@@ -844,6 +1173,22 @@ export default function App() {
                   </>
                 )}{" "}
                 <span className="font-mono text-zinc-600">{id}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    api
+                      .cancelTicket(id)
+                      .then(() => {
+                        refresh();
+                        loadMessages();
+                        loadHealth(false);
+                      })
+                      .catch((e) => setError(String(e)))
+                  }
+                  className="ml-auto rounded border border-amber-400/30 px-1.5 py-0.5 text-[10.5px] text-amber-200 hover:bg-amber-400/10"
+                >
+                  Cancel
+                </button>
               </div>
             ))}
           </div>
@@ -881,40 +1226,84 @@ export default function App() {
                 rows={2}
                 className="w-full resize-none select-text bg-transparent text-[13px] outline-none placeholder:text-zinc-600"
               />
-              <div className="mt-2 flex items-center gap-2 text-xs">
-                <span className="text-zinc-500">To</span>
-                <select
-                  value={to}
-                  onChange={(e) => setTo(e.target.value)}
-                  className="rounded-md border border-white/10 bg-black/40 px-2 py-1"
-                >
-                  {sessionId && (
-                    <option value="__all__">Everyone in this thread</option>
+              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/5 pt-2.5 text-xs">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <AgentPicker
+                    ov={ov}
+                    members={room.participants}
+                    value={to}
+                    onChange={setTo}
+                    allowAll={Boolean(sessionId)}
+                    prefix="To"
+                  />
+
+                  {to !== "__all__" && (
+                    <ModelPicker
+                      agent={to}
+                      info={activeModels}
+                      value={currentModel}
+                      loading={modelsLoading}
+                      onChange={(v) =>
+                        setSelectedModels((prev) => ({ ...prev, [to]: v }))
+                      }
+                      onRefresh={() => loadModels(to, true)}
+                      onCustom={async () => {
+                        const custom = await promptText({
+                          title: `Custom model for ${agentMeta(to).name}`,
+                          message: `Enter exact CLI model ID (e.g. sonnet-4-thinking, gpt-6.2-sol, o3):`,
+                          placeholder: activeModels?.defaultModel ?? "model-id",
+                          confirm: "Use model",
+                        });
+                        if (custom?.trim()) {
+                          setSelectedModels((prev) => ({
+                            ...prev,
+                            [to]: custom.trim(),
+                          }));
+                        }
+                      }}
+                    />
                   )}
-                  <AgentOptions ov={ov} members={room.participants} />
-                </select>
-                {to !== "__all__" && (
-                  <>
-                    <span className="text-zinc-500">then →</span>
-                    <select
+
+                  {to !== "__all__" && (
+                    <AgentPicker
+                      ov={ov}
+                      members={room.participants}
                       value={then}
-                      onChange={(e) => setThen(e.target.value)}
-                      className="rounded-md border border-white/10 bg-black/40 px-2 py-1"
-                    >
-                      <option value="none">nobody</option>
-                      <AgentOptions
-                        ov={ov}
-                        members={room.participants}
-                        exclude={to}
-                      />
-                    </select>
-                  </>
-                )}
-                <AttachButton
-                  onPick={(f) => setFiles((cur) => [...cur, ...f])}
-                />
+                      onChange={setThen}
+                      exclude={to}
+                      allowNone
+                      prefix="Then"
+                    />
+                  )}
+
+                  <AttachButton
+                    onPick={(f) => setFiles((cur) => [...cur, ...f])}
+                  />
+
+                  <button
+                    type="button"
+                    data-testid="plan-mode-toggle"
+                    onClick={() => setPlanMode((v) => !v)}
+                    className={`flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition ${
+                      planMode
+                        ? "border-amber-400/50 bg-amber-500/15 text-amber-200"
+                        : /\b(create|make|draft|write|propose)\b.*\bplan\b|\bplan (on|for) this\b/i.test(text)
+                          ? "border-sky-400/50 bg-sky-500/15 text-sky-200 animate-pulse"
+                          : "border-white/10 bg-black/30 text-zinc-400 hover:border-white/20 hover:text-zinc-200"
+                    }`}
+                    title="Plan Mode: tell the agent to author a structured .plan.md in the Plans tab (read-only)"
+                  >
+                    <FileText size={11} />{" "}
+                    {!planMode &&
+                    /\b(create|make|draft|write|propose)\b.*\bplan\b|\bplan (on|for) this\b/i.test(
+                      text,
+                    )
+                      ? "Plan Mode (Suggested)"
+                      : "Plan Mode"}
+                  </button>
+                </div>
                 <button
-                  className={`${btnPrimary} ml-auto`}
+                  className={`${btnPrimary} shrink-0 rounded-full px-3.5`}
                   disabled={!text.trim() || sending}
                   onClick={send}
                 >
@@ -1210,21 +1599,57 @@ export default function App() {
                 </div>
               </div>
               <PublicAccessCard onManage={() => setShowSettings("access")} />
+              <ProviderUsageCard
+                activeAgent={to}
+                providers={ov.providers}
+              />
               <div>
-                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
-                  Handshakes
+                <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
+                  <span>Health & Handshakes</span>
+                  <button
+                    type="button"
+                    onClick={() => loadHealth(true)}
+                    disabled={pinging}
+                    className="rounded px-1.5 py-0.5 text-[10px] font-normal normal-case text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+                  >
+                    {pinging ? "Pinging…" : "Ping all"}
+                  </button>
                 </div>
-                {ov.providers.map((p) => (
-                  <div key={p.id} className="mb-1.5 flex items-center gap-2">
-                    <Dot on={!!p.connectedAt} />
-                    <span className="flex-1">{agentMeta(p.id).name}</span>
-                    <span className="text-zinc-600">
-                      {p.connectedAt
-                        ? `${p.calls} calls · ${ago(p.lastSeen)}`
-                        : "—"}
-                    </span>
-                  </div>
-                ))}
+                {ov.providers.map((p) => {
+                  const h = health[p.id];
+                  const st = providerState(
+                    p.id,
+                    !!p.connectedAt,
+                    detect[p.id],
+                    h,
+                  );
+                  return (
+                    <div
+                      key={p.id}
+                      className="mb-1.5 flex items-center gap-2"
+                      title={h?.detail || st.label}
+                    >
+                      <Dot on={st.on} pulse={st.pulse} tone={st.tone} />
+                      <span className="flex-1 truncate">
+                        {agentMeta(p.id).name}
+                      </span>
+                      <span
+                        className={`text-[10.5px] ${
+                          st.tone === "red"
+                            ? "text-red-400"
+                            : st.tone === "amber"
+                              ? "text-amber-300"
+                              : "text-zinc-500"
+                        }`}
+                      >
+                        {st.label}
+                      </span>
+                      <span className="text-zinc-600">
+                        {p.connectedAt ? `${p.calls} · ${ago(p.lastSeen)}` : "—"}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
               <div>
                 <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
@@ -1276,8 +1701,10 @@ export default function App() {
           initial={connectInit.agent}
           scope={connectInit.scope}
           replies={replies}
-          onClose={() => (setShowConnect(false), loadDetect())}
-          onChanged={() => (refresh(), loadDetect())}
+          health={health}
+          onRefreshHealth={(force) => loadHealth(force)}
+          onClose={() => (setShowConnect(false), loadDetect(), loadHealth(false))}
+          onChanged={() => (refresh(), loadDetect(), loadHealth(true))}
         />
       )}
       {showNewRoom && (

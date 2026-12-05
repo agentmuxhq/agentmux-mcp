@@ -13,7 +13,10 @@ async fn questions_from_home_go_to_their_product() {
     let home = ws.parent().unwrap().join("home-diablo");
     std::fs::create_dir_all(&home).unwrap();
     // SAFETY: only test in this binary. Cursor runs its MCP server in the user's home folder.
-    unsafe { std::env::set_var("HOME", &home) };
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("AGENTMUX_SKIP_PREFLIGHT_PING", "1");
+    };
     let v = &core.vault;
 
     // Two real products, each with history.
@@ -84,7 +87,7 @@ async fn questions_from_home_go_to_their_product() {
     agentmux_core::engines::configure(v, "writer", &json!({"kind": "ollama", "url": url, "model": "m"})).unwrap();
     assert_eq!(router::suggest_room_name(v, Some("site"), "refactor the marketing site").await, "Apito Website Refactor");
     match router::route_product(v, "cursor", Some("zebra"), "unrelated zebra question", true).await.unwrap() {
-        ProductRoute::New { name } => assert_eq!(name, "Apito Website Refactor"),
+        ProductRoute::New { name, .. } => assert_eq!(name, "Apito Website Refactor"),
         other => panic!("{other:?}"),
     }
 }

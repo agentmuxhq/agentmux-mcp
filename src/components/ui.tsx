@@ -45,15 +45,33 @@ export function Avatar({ id, size = 28 }: { id: string; size?: number }) {
   );
 }
 
-export function Dot({ on, pulse }: { on: boolean; pulse?: boolean }) {
+export function Dot({
+  on,
+  pulse,
+  tone,
+}: {
+  on: boolean;
+  pulse?: boolean;
+  tone?: "green" | "amber" | "red" | "zinc";
+}) {
+  const resolved = tone ?? (on ? "green" : pulse ? "amber" : "zinc");
+  const color =
+    resolved === "green"
+      ? "bg-emerald-400"
+      : resolved === "amber"
+        ? "bg-amber-400"
+        : resolved === "red"
+          ? "bg-red-500"
+          : "bg-zinc-600";
+  const pingColor = resolved === "red" ? "bg-red-500" : "bg-amber-400";
   return (
     <span className="relative flex h-2 w-2">
       {pulse && (
-        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-60" />
+        <span
+          className={`absolute inline-flex h-full w-full animate-ping rounded-full ${pingColor} opacity-60`}
+        />
       )}
-      <span
-        className={`relative inline-flex h-2 w-2 rounded-full ${on ? "bg-emerald-400" : pulse ? "bg-amber-400" : "bg-zinc-600"}`}
-      />
+      <span className={`relative inline-flex h-2 w-2 rounded-full ${color}`} />
     </span>
   );
 }

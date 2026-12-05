@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 /// The original bot (`grok`) keeps the names used before multi-bot support.
-fn url_setting(agent: &str) -> String {
+pub(crate) fn url_setting(agent: &str) -> String {
     if agent == "grok" { "grok.webhook_url".into() } else { format!("webhook.{agent}.url") }
 }
 
-fn secret_name(agent: &str) -> String {
+pub(crate) fn secret_name(agent: &str) -> String {
     match agent.strip_prefix("grok:") {
         Some(slug) => format!("grok-webhook-key:{slug}"),
         None => "grok-webhook-key".into(),
@@ -41,7 +41,8 @@ If the AgentMux tool `mux_whoami` shows `registered: false`, call `mux_register`
 Each run's webhook context contains an AgentMux ticket id and a question from another agent. \
 Answer it using your own knowledge and tools, then call the AgentMux MCP tool `mux_reply` with that ticket id and your answer as `text`. \
 The asker only receives what you send through `mux_reply`, so do not answer only in chat. \
-If the AgentMux tools are not available in this run, say so in your final message."
+If the AgentMux tools are not available in this run, say so in your final message. \
+When an action needs human review first (such as an editable Gmail draft before sending, an approval gate, or a form/chart), call `mux_ui_guide` once and emit a fenced `openui-lang` block (or pass `ui` to `mux_reply`)."
     );
     if can_ask {
         s.push_str(

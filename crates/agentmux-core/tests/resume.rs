@@ -42,9 +42,22 @@ printf '%s' '{{"result":"Answer from the linked Claude chat.","usage":{{"input_t
 if [ "$1" = "--resume" ]; then printf '%s' '{{"session_id":"x","response":"Resumed Gemini session.","stats":{{"models":{{"gemini-3.6-flash":{{"tokens":{{"prompt":9000,"cached":8500,"candidates":20}}}}}}}}}}'; else echo "Fresh Gemini answer."; fi"#,
             log = d.join("gemini.log").display()
         ));
+        let cursor = script("cursor-agent", format!(
+            r#"printf '%s\n' "$*" >> {log}
+if [ "$1" = "status" ]; then
+  if [ -f {logged_out} ]; then echo "Not logged in"; exit 0; fi
+  echo "Logged in as test@example.com"; exit 0
+fi
+if [ "$3" = "create-chat" ]; then echo "cur-chat-999"; sleep 5; exit 0; fi
+printf '%s' '{{"type":"result","subtype":"success","session_id":"cur-chat-999","result":"Answer from Cursor session.","usage":{{"input_tokens":120,"cache_read_input_tokens":90,"output_tokens":15}},"duration_ms":350}}'"#,
+            log = d.join("cursor.log").display(),
+            logged_out = d.join("cursor-logged-out").display()
+        ));
         // SAFETY: set once, before any CLI lookup in this binary.
         unsafe {
+            std::env::set_var("AGENTMUX_SKIP_PREFLIGHT_PING", "1");
             std::env::set_var("AGENTMUX_CODEX_BIN", &codex);
+            std::env::set_var("AGENTMUX_CURSOR_BIN", &cursor);
             std::env::set_var("CODEX_HOME", d.join("codex"));
             std::env::set_var("CLAUDE_CONFIG_DIR", d.join("claude"));
             std::env::set_var("PATH", format!("{}:/usr/bin:/bin", d.join("bin").display()));
@@ -197,7 +210,7 @@ async fn gemini_keeps_one_session_per_thread_and_resumes_it() {
     let run = v.runs(&t2).unwrap().into_iter().find(|x| x["mode"] == "resumed").expect("resumed");
     assert_eq!((run["nativeId"].as_str(), run["usage"]["cached"].as_i64()), (Some(id.as_str()), Some(8500)));
     let log = std::fs::read_to_string(d.join("gemini.log")).unwrap();
-    assert!(log.contains(&format!("--session-id {id}")) && log.contains(&format!("--resume {id}")) && log.contains("--approval-mode plan"), "{log}");
+    assert!(log.contains(&format!("--session-id {id}")) && log.contains(&format!("--resume {id}")) && log.contains("gemini-readonly.toml") && log.contains("--allowed-mcp-server-names agentmux"), "{log}");
     // A day later the cache is long cold: a fresh run with the brief instead, and the record says why.
     {
         let c = rusqlite::Connection::open(ws.parent().unwrap().join("vault.db")).unwrap();
@@ -212,4 +225,43 @@ async fn gemini_keeps_one_session_per_thread_and_resumes_it() {
     let (r, _) = tool(&core, "cursor", &ws, "mux_ask_peer", json!({"to": "gemini", "question": "One more", "topic": "Routing review", "wait_s": 20})).await.unwrap();
     let t4 = r["ticket"].as_str().unwrap().to_string();
     assert!(v.runs(&t4).unwrap().iter().any(|x| x["reason"].as_str().unwrap_or("").contains("Gemini CLI chat")), "{:?}", v.runs(&t4));
+}
+
+#[tokio::test]
+async fn cursor_keeps_one_session_per_thread_and_resumes_it() {
+    let d = fakes().clone();
+    let (core, ws) = setup("resume-cursor");
+    let v = &core.vault;
+
+    // 1. Pre-flight auth detection catches "Not logged in" cleanly.
+    std::fs::write(d.join("cursor-logged-out"), "").unwrap();
+    let (r, _) = tool(&core, "claude", &ws, "mux_ask_peer", json!({"to": "cursor", "question": "Check auth?", "topic": "Cursor auth", "wait_s": 20})).await.unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert!(r["error"].as_str().unwrap().contains("cursor-agent login"), "{r}");
+    std::fs::remove_file(d.join("cursor-logged-out")).unwrap();
+
+    // 2. First question to Cursor on a thread: create-chat gives cur-chat-999, wakes with --plan
+    //    and --approve-mcps and --output-format json, and links cur-chat-999 in agent_threads.
+    let (r, _) = tool(&core, "claude", &ws, "mux_ask_peer", json!({"to": "cursor", "question": "Plan the billing fix", "topic": "Cursor billing", "new_session": true, "wait_s": 20})).await.unwrap();
+    assert_eq!(r["status"], "answered", "{r}");
+    assert_eq!(r["answer"], "Answer from Cursor session.", "{r}");
+    let t1 = r["ticket"].as_str().unwrap().to_string();
+    let session = session_of(&core, &t1);
+    assert_eq!(v.native_for("cursor", &session).unwrap().unwrap().native_id, "cur-chat-999");
+
+    // 3. Second question on the same thread resumes cur-chat-999 without calling create-chat again.
+    let (r, _) = tool(&core, "claude", &ws, "mux_ask_peer", json!({"to": "cursor", "question": "Also check webhooks", "topic": "Cursor billing", "wait_s": 20})).await.unwrap();
+    assert_eq!(r["status"], "answered", "{r}");
+    assert_eq!(r["answer"], "Answer from Cursor session.", "{r}");
+    let t2 = r["ticket"].as_str().unwrap().to_string();
+    let run = v.runs(&t2).unwrap().into_iter().find(|x| x["mode"] == "resumed").expect("resumed cursor run");
+    assert_eq!((run["nativeId"].as_str(), run["usage"]["cached"].as_i64()), (Some("cur-chat-999"), Some(90)));
+    let log = std::fs::read_to_string(d.join("cursor.log")).unwrap();
+    assert!(log.contains("--plan") && log.contains("--approve-mcps") && log.contains("--resume cur-chat-999"), "{log}");
+
+    // 4. Verify resume::spec omits --plan when allow_edits is true.
+    let link = v.native_for("cursor", &session).unwrap().unwrap();
+    let edit_spec = agentmux_core::resume::spec(&link, "Apply fix", true, None).unwrap();
+    assert!(!edit_spec.args.iter().any(|a| a == "--plan"), "{:?}", edit_spec.args);
+    assert!(edit_spec.args.windows(2).any(|w| w == ["--resume", "cur-chat-999"]));
 }

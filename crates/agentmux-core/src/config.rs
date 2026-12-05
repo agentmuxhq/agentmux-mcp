@@ -52,6 +52,58 @@ pub const MAX_HOPS: i64 = 3;
 pub const MAX_QUEUED: i64 = 10;
 const DEFAULT_WAKE_TIMEOUT_SECS: u64 = 300;
 
+pub const UI_SETTINGS: &[&str] = &[
+    "media.max_mb",
+    "rooms.wake_on_change",
+    "engine.guard.threshold",
+    "resume.enabled",
+    "resume.codex_desktop",
+    "resume.claude_code",
+    "resume.gemini_cli",
+    "resume.agent_sessions",
+    "resume.owned_max_age_hours",
+    "worktree.default_enabled",
+    "worktree.run_project_check",
+    "brief.context_max_bytes",
+    "brief.delta_max_bytes",
+    "memory.inject_agent_memory",
+    "memory.extract_facts",
+    "router.learned_rule_min_count",
+    "router.route_threshold",
+    "router.room_naming_rules",
+    "engine.route.idle_secs",
+    "engine.route.top_k",
+    "updates.auto",
+];
+
+pub fn profiles_dir() -> PathBuf {
+    home().join("profiles")
+}
+
+/// True when `key` is a non-secret AgentMux setting that UI or local agents may read and update.
+pub fn is_mutable_setting(key: &str) -> bool {
+    if UI_SETTINGS.contains(&key) {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("model.") {
+        if let Some((agent, kind)) = rest.rsplit_once('.') {
+            return matches!(kind, "plan" | "execute")
+                && !agent.is_empty()
+                && agent
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'));
+        }
+    }
+    if let Some(rest) = key.strip_prefix("provider.") {
+        if let Some((fam, field)) = rest.rsplit_once('.') {
+            return matches!(field, "connection_method" | "multi_profile")
+                && !fam.is_empty()
+                && fam.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        }
+    }
+    false
+}
+
 /// How long a woken agent has to answer. `AGENTMUX_WAKE_TIMEOUT_SECS` overrides it (tests).
 pub fn wake_timeout_secs() -> u64 {
     std::env::var("AGENTMUX_WAKE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_WAKE_TIMEOUT_SECS)

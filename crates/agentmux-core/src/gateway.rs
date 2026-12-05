@@ -45,11 +45,37 @@ fn token_secret(agent: &str) -> String {
     }
 }
 /// Tools a remote (tunnelled) caller may use.
-pub const REMOTE_TOOLS: &[&str] = &["mux_whoami", "mux_contacts", "mux_register", "mux_inbox", "mux_reply", "mux_updates", "mux_sessions", "mux_search", "mux_brief", "mux_send_note"];
+pub const REMOTE_TOOLS: &[&str] = &[
+    "mux_whoami",
+    "mux_contacts",
+    "mux_register",
+    "mux_inbox",
+    "mux_reply",
+    "mux_updates",
+    "mux_sessions",
+    "mux_search",
+    "mux_brief",
+    "mux_send_note",
+    "mux_system_status",
+    "mux_activity",
+    "mux_memory_status",
+    "mux_remember",
+    "mux_memories",
+    "mux_forget",
+    "mux_engines_status",
+    "mux_models",
+    "mux_ui_guide",
+    "mux_settings_get",
+    "mux_rename_room",
+    "mux_rename_session",
+    "mux_list_plans",
+    "mux_get_plan",
+    "mux_create_plan",
+];
 /// Added for a bot that has been switched on to start conversations.
-pub const ASK_TOOLS: &[&str] = &["mux_ask_peer", "mux_get_reply"];
+pub const ASK_TOOLS: &[&str] = &["mux_ask_peer", "mux_get_reply", "mux_approve", "mux_dispatch_job"];
 /// Per bot: at most this many new questions to other agents per hour.
-const MAX_ASKS_PER_HOUR: usize = 30;
+pub const MAX_ASKS_PER_HOUR: usize = 30;
 const CF_TOKEN_SECRET: &str = "cloudflare-tunnel-token";
 /// The last permanent tunnel config that worked (JSON), and the host the user chose to give up.
 const LAST_GOOD: &str = "tunnel.last_good";
@@ -1003,12 +1029,12 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
         if permanent_cf {
             // The hostname is in settings; just find the process we launched.
             if let (Some(pid), Some(h)) = (
-                find_pid(&format!("cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:{} run", metrics_port(port))),
+                find_pid(&format!("cloudflared tunnel --no-autoupdate( --config [^ ]+)? --metrics 127.0.0.1:{} run", metrics_port(port))),
                 self.setting("tunnel.cf_hostname"),
             ) {
                 found = Some((pid, "cloudflared", format!("https://{h}")));
             }
-        } else if let Some(pid) = find_pid(&format!("cloudflared tunnel --no-autoupdate( --metrics [^ ]+)? --url http://127.0.0.1:{port}")) {
+        } else if let Some(pid) = find_pid(&format!("cloudflared tunnel --no-autoupdate( --config [^ ]+)?( --metrics [^ ]+)? --url http://127.0.0.1:{port}")) {
             // Older launches used cloudflared's default metrics ports (20241-20245).
             for mp in std::iter::once(metrics_port(port)).chain(20241..=20245) {
                 let Ok(r) = http.get(format!("http://127.0.0.1:{mp}/quicktunnel")).send().await else { continue };
@@ -1550,11 +1576,18 @@ async fn mcp_post(State(g): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes
                 }
             }
             if item["method"] == "tools/call" && item["params"]["name"] == "mux_ask_peer" && tools.contains(&"mux_ask_peer") {
-                // A remote bot can't pick a room or session: its questions go to the neutral home
-                // room, so no workspace diff or notes ride along, and it can't write into someone's thread.
+                // A remote bot can never force an arbitrary session id (only an authorized thread handle).
+                // Keep any clean short product `room` hint so `decision.rs` / `route_product` can route
+                // project tasks out of Inbox while keeping repo/diff read-only.
                 if let Some(a) = item["params"]["arguments"].as_object_mut() {
-                    a.remove("room");
                     a.remove("session");
+                    let bad_room = a
+                        .get("room")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|r| r.len() > 60 || r.contains('/') || r.contains('\\') || r.contains(".."));
+                    if bad_room {
+                        a.remove("room");
+                    }
                 }
                 // The one exception: a thread handle AgentMux issued to this bot. It is checked before
                 // the question budget and the guard, so an invalid one is refused outright and costs nothing.

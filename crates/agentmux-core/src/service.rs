@@ -50,6 +50,7 @@ pub async fn run_headless(core: Arc<Core>) -> Result<()> {
     // Close orphaned questions; auto-sync when switched on.
     let c = core.clone();
     tokio::spawn(async move {
+        c.sweep_stale();
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             c.sweep_stale();

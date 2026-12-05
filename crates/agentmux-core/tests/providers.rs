@@ -23,7 +23,25 @@ fn fake_bin(dir: &PathBuf, name: &str) {
 #[test]
 fn registry_and_golden_wake_args() {
     let ids: Vec<String> = providers::builtin().iter().map(|p| p.info().id).collect();
-    assert_eq!(ids, ["cursor", "grok", "claude", "chatgpt", "gemini", "claude-desktop", "opencode"]);
+    assert_eq!(
+        ids,
+        [
+            "cursor",
+            "grok",
+            "claude",
+            "chatgpt",
+            "gemini",
+            "hermes",
+            "nous",
+            "deepseek",
+            "minimax",
+            "openrouter",
+            "zai",
+            "kimi",
+            "claude-desktop",
+            "opencode",
+        ]
+    );
     for p in providers::builtin() {
         let i = p.info();
         assert!(!i.name.is_empty() && i.color.starts_with('#'), "{i:?}");
@@ -32,7 +50,8 @@ fn registry_and_golden_wake_args() {
     assert!(providers::multi_instance("grok:job-hunter") && providers::remote_access("grok:x"));
     assert!(!providers::multi_instance("claude") && !providers::remote_access("cursor"));
     assert_eq!(providers::get("grok:job-hunter").unwrap().info().id, "grok");
-    assert!(providers::get("claude:x").is_none(), "only multi-instance providers take a suffix");
+    assert_eq!(providers::get("claude:work").unwrap().info().id, "claude");
+    assert!(providers::get("claude-desktop:x").is_none(), "single-connection providers never take a suffix");
     assert!(providers::get("claude").unwrap().caps().context_hook);
 
     let bins = tmp("bins");
@@ -42,21 +61,38 @@ fn registry_and_golden_wake_args() {
     // SAFETY: this is the only test in this binary that touches the environment.
     unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bins.display())) };
     let args = |id: &str, edits: bool| {
-        let r = WakeRequest { prompt: "P", workspace: "/ws", allow_edits: edits, ticket: "T-1" , session: ""};
+        let r = WakeRequest { prompt: "P", workspace: "/ws", allow_edits: edits, ticket: "T-1" , session: "", model: None};
         providers::get(id).unwrap().wake(&r).map(|w| w.args)
     };
-    assert_eq!(args("cursor", false).unwrap(), ["-p", "P", "--trust", "--workspace", "/ws", "--output-format", "text", "--mode", "ask"]);
-    assert_eq!(args("cursor", true).unwrap(), ["-p", "P", "--trust", "--workspace", "/ws", "--output-format", "text"]);
+    assert_eq!(args("cursor", false).unwrap(), ["-p", "P", "--trust", "--approve-mcps", "--workspace", "/ws", "--output-format", "json", "--plan"]);
+    assert_eq!(args("cursor", true).unwrap(), ["-p", "P", "--trust", "--approve-mcps", "--workspace", "/ws", "--output-format", "json"]);
     assert_eq!(args("claude", false).unwrap(), ["-p", "P", "--permission-mode", "plan"]);
     assert_eq!(args("claude", true).unwrap(), ["-p", "P", "--permission-mode", "acceptEdits"]);
-    assert_eq!(args("chatgpt", false).unwrap(), ["exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", "/ws", "P"]);
+    let cg_ro = args("chatgpt", false).unwrap();
+    assert_eq!(&cg_ro[..5], ["exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral"]);
+    assert!(cg_ro.iter().any(|a| a.contains("mux_ask_peer.approval_mode=\"approve\"")), "{cg_ro:?}");
+    assert_eq!(&cg_ro[cg_ro.len() - 3..], ["-C", "/ws", "P"]);
     assert_eq!(args("chatgpt", true).unwrap()[2], "workspace-write");
     let g = args("gemini", false).unwrap();
-    assert_eq!(g[..7], ["-p", "P", "--skip-trust", "--approval-mode", "plan", "--output-format", "text"]);
-    assert_eq!(g[7], "--session-id");
-    assert!(g[8].starts_with(providers::chat_hook::WAKE_SESSION_PREFIX) && g[8].len() == 36, "a UUID marked as AgentMux's: {}", g[8]);
+    assert_eq!(g[..5], ["-p", "P", "--skip-trust", "--approval-mode", "default"]);
+    assert!(g.windows(2).any(|w| w == ["--allowed-mcp-server-names", "agentmux"]), "{g:?}");
+    let policy_path = g.windows(2).find(|w| w[0] == "--policy").map(|w| w[1].clone()).unwrap();
+    let policy_txt = std::fs::read_to_string(&policy_path).unwrap();
+    assert!(policy_txt.contains("write_file") && policy_txt.contains("mcpName = \"agentmux\""), "{policy_txt}");
+    let sid_idx = g.iter().position(|x| x == "--session-id").unwrap();
+    assert!(g[sid_idx + 1].starts_with(providers::chat_hook::WAKE_SESSION_PREFIX) && g[sid_idx + 1].len() == 36);
     assert_eq!(args("gemini", true).unwrap()[4], "auto_edit");
     assert!(args("grok", false).is_none(), "Grok is woken by webhook, not a CLI");
+
+    // Empty workspace (e.g. Inbox room) must omit -C / --workspace instead of passing "".
+    let empty_ws = WakeRequest { prompt: "P", workspace: "", allow_edits: false, ticket: "T-1", session: "", model: Some("gpt-6.2-sol@high") };
+    let codex_empty = providers::get("chatgpt").unwrap().wake(&empty_ws).unwrap().args;
+    assert!(!codex_empty.iter().any(|a| a == "-C"), "{codex_empty:?}");
+    assert!(codex_empty.windows(2).any(|w| w == ["-m", "gpt-6.2-sol"]), "{codex_empty:?}");
+    assert!(codex_empty.windows(2).any(|w| w == ["-c", "model_reasoning_effort=\"high\""]), "{codex_empty:?}");
+    let cursor_empty = providers::get("cursor").unwrap().wake(&empty_ws).unwrap().args;
+    assert!(!cursor_empty.iter().any(|a| a == "--workspace"), "{cursor_empty:?}");
+    assert!(cursor_empty.windows(2).any(|w| w == ["--model", "gpt-6.2-sol@high"]), "{cursor_empty:?}");
 }
 
 #[test]
@@ -176,7 +212,7 @@ fn claude_desktop_registers_in_the_app_config_and_waits_in_its_inbox() {
     let p = providers::get("claude-desktop").unwrap();
     assert_eq!(p.info().name, "Claude Desktop");
     assert_eq!(p.caps().wake, "inbox", "a chat can't be woken headlessly");
-    assert!(p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" , session: ""}).is_none());
+    assert!(p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" , session: "", model: None}).is_none());
     assert!(!p.configured());
     p.install(&PathBuf::from("/Users/x/.agentmux/bin/agentmux")).unwrap();
     assert!(p.configured());
@@ -237,8 +273,8 @@ fn opencode_registers_in_either_config_format_and_wakes_read_only() {
     let bin_dir = tmp("opencode-bin");
     fake_bin(&bin_dir, "opencode");
     unsafe { std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default())) };
-    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" , session: ""}).unwrap();
+    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: false, ticket: "T-1" , session: "", model: None}).unwrap();
     assert_eq!(w.args, ["run", "--agent", "plan", "--auto", "--archived", "--title", "AgentMux T-1", "hi"]);
-    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: true, ticket: "T-1" , session: ""}).unwrap();
+    let w = p.wake(&WakeRequest { prompt: "hi", workspace: "/tmp", allow_edits: true, ticket: "T-1" , session: "", model: None}).unwrap();
     assert_eq!(w.args[2], "build");
 }

@@ -152,7 +152,17 @@ wait"#,
     assert_eq!(bot, "grok:job-hunter");
     // Its token is set in the environment: bound explicitly (`agentmux bot token <id> --adopt`).
     gw.adopt_token(&bot).unwrap();
-    let t_bot = core.start_ticket(&cursor, None, &bot, "private to the job hunter", None).unwrap();
+    let t_bot = core
+        .start_ticket_with(
+            &cursor,
+            None,
+            None,
+            &bot,
+            "private to the job hunter",
+            None,
+            &agentmux_core::AskOpts { new_session: true, ..Default::default() },
+        )
+        .unwrap();
     let inbox2 = rpc(&c, None, Some(TOKEN2), call("mux_inbox", json!({}))).await.json::<Value>().await.unwrap();
     let text2 = inbox2["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text2.contains(&t_bot) && !text2.contains("job hunter bot?"), "{text2}");
@@ -253,7 +263,8 @@ wait"#,
         "echo '{\"lvl\":\"eror\",\"err\":\"authentication failed: ERR_NGROK_4018\"}'\nexit 1",
     );
     gw.start().await.unwrap();
-    let s = wait_state(&gw, "error").await;
+    let s = wait_state(&gw, "needs_reauth").await;
+    assert_eq!(s["reauth"], "ngrok-authtoken");
     assert!(s["error"].as_str().unwrap().contains("ERR_NGROK_4018"), "{s}");
 
     // ── permanent Cloudflare tunnel (named, in the user's account) ──
@@ -296,7 +307,10 @@ esac"#
     let s = wait_state(&gw, "running").await;
     assert_eq!(s["mcpUrl"], "https://mux.example.com/mcp", "URL is known up front");
     let runargs = std::fs::read_to_string(dir.join("runargs")).unwrap();
-    assert!(runargs.contains(&format!("run --url http://127.0.0.1:{PORT} 1111-2222")), "{runargs}");
+    assert!(
+        runargs.contains("run ") && runargs.contains(&format!("--url http://127.0.0.1:{PORT} 1111-2222")),
+        "{runargs}"
+    );
     assert_eq!(rpc(&c, Some("mux.example.com"), Some(TOKEN), json!({"jsonrpc":"2.0","id":9,"method":"ping"})).await.status(), 200);
     assert!(gw.cf_reset().is_err(), "can't switch mode while running");
     // A relaunched app adopts the permanent tunnel by its hostname.

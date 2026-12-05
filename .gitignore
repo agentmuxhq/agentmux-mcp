@@ -14,3 +14,4 @@ src-tauri/binaries/
 .claude/
 release/
 release-notes/*.tmp
+logs/

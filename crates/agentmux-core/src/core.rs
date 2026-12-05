@@ -24,10 +24,16 @@ pub struct AskOpts {
     /// answered from the record without a ticket; "status + do it again" gets both. Set for agents'
     /// questions (MCP); the app's own messages always go to the agent.
     pub intent_check: bool,
+    /// Optional per-task / per-plan model override (e.g. "sonnet-4-thinking", "o3").
+    pub model: Option<String>,
     /// A thread note (`notes.rs`): addressed to a thread, not an agent. Its owner may be the asking
     /// agent itself (another chat of it, in another folder); the caller's own chat binding, current
     /// product and git snapshot are left alone; one open note per target thread.
     pub note: bool,
+    /// True when the concrete profile id (even a primary id without `:`) has already been selected.
+    pub profile_confirmed: bool,
+    /// True when the user/caller asked the woken agent to author a structured Plan Mode `.plan.md`.
+    pub plan_mode: bool,
 }
 
 /// Where a question goes: the one decision every new question gets before anything is created.
@@ -144,6 +150,9 @@ impl Core {
     /// Rename a room. Every thread gets a notice, every member gets one in mux_updates (and the
     /// Claude Code hook), and members that keep memory between runs (webhook bots) are woken with it.
     pub fn rename_room(self: &Arc<Self>, room: &str, title: &str, by: &str) -> Result<String> {
+        if self.vault.room(room)?.and_then(|r| r["title"].as_str().map(String::from)).as_deref() == Some("Inbox") {
+            bail!("Inbox cannot be renamed");
+        }
         let (old, new) = self.vault.rename_room(room, title)?;
         if old == new {
             return Ok(new);
@@ -151,7 +160,25 @@ impl Core {
         let who = if by == "user" { "You".to_string() } else { self.vault.agent_name(by) };
         let text = format!("Room renamed: \"{old}\" is now \"{new}\" (by {who}). Use the new name when you refer to it.");
         self.announce(room, &text, by)?;
+        self.emit("room", json!({"id": room}));
         Ok(new)
+    }
+
+    /// Move a single thread/session into `into_room`, preserving messages/tickets/facts/cards.
+    pub fn move_session(self: &Arc<Self>, session: &str, into_room: &str, by: &str) -> Result<(String, String, String)> {
+        let target = if self.vault.room(into_room)?.is_some() {
+            into_room.to_string()
+        } else {
+            self.vault
+                .find_room(into_room)?
+                .ok_or_else(|| anyhow::anyhow!("unknown room '{into_room}'"))?
+        };
+        let (title, from_room, to_room) = self.vault.move_session(session, &target)?;
+        let who = if by == "user" { "You".to_string() } else { self.vault.agent_name(by) };
+        self.announce(&to_room, &format!("Thread \"{title}\" was moved here (by {who})."), by)?;
+        self.emit("room", json!({"id": from_room}));
+        self.emit("room", json!({"id": to_room}));
+        Ok((title, from_room, to_room))
     }
 
     /// File the caller's folder under a product room, by name. Creates the room if it doesn't exist.
@@ -316,21 +343,50 @@ impl Core {
 
     /// Turn what a caller typed (`grok:job-hunter`, `job-hunter`, `Job Hunter`, `grok`) into an agent id.
     pub fn resolve_agent(&self, raw: &str) -> Result<String> {
+        self.resolve_agent_in(raw, None)
+    }
+
+    /// Like [`resolve_agent`], but when a generic family name (`"grok"`, `"claude"`, `"chatgpt"`)
+    /// is given and multiple profiles exist, checks `session_hint` first: if **exactly one**
+    /// profile of that family participates in the thread, auto-resolves to that profile instead of
+    /// guessing or failing.
+    pub fn resolve_agent_in(&self, raw: &str, session_hint: Option<&str>) -> Result<String> {
         let want = raw.trim().trim_start_matches('@');
         let providers = self.vault.providers()?;
         let list = |ps: &[&Value]| ps.iter().map(|p| format!("{} ({})", p["id"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ");
-        let bots: Vec<&Value> = providers.iter().filter(|p| p["family"] == "grok").collect();
-        if want == "grok" && bots.len() > 1 {
-            // "grok" alone is ambiguous. The original bot is addressed by its name, added bots by name or id.
-            let shown = bots
+        let fam_profiles: Vec<&Value> = providers
+            .iter()
+            .filter(|p| {
+                let id = p["id"].as_str().unwrap_or("");
+                let fam = p["family"].as_str().filter(|s| !s.is_empty()).unwrap_or_else(|| crate::providers::family_of(id));
+                fam.eq_ignore_ascii_case(want)
+            })
+            .collect();
+        if fam_profiles.len() > 1 {
+            if let Some(sess) = session_hint.filter(|s| !s.is_empty()) {
+                let members = self.vault.session_members(sess).unwrap_or_default();
+                let in_thread: Vec<&str> = fam_profiles
+                    .iter()
+                    .filter_map(|p| p["id"].as_str())
+                    .filter(|id| members.iter().any(|m| m == id))
+                    .collect();
+                if in_thread.len() == 1 {
+                    return Ok(in_thread[0].to_string());
+                }
+            }
+            let shown = fam_profiles
                 .iter()
                 .map(|p| {
                     let (id, name) = (p["id"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or(""));
-                    if id == "grok" { format!("\"{name}\"") } else { format!("\"{name}\" ({id})") }
+                    if !id.contains(':') { format!("\"{name}\"") } else { format!("\"{name}\" ({id})") }
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            bail!("several Grok bots are connected: {shown}. Ask again using one bot's name (or id)");
+            if want.eq_ignore_ascii_case("grok") {
+                bail!("several Grok bots are connected: {shown}. Ask again using one bot's name (or id)");
+            } else {
+                bail!("several {want} profiles are connected: {shown}. Ask again using one profile's name (or id)");
+            }
         }
         if let Some(p) = providers.iter().find(|p| p["id"] == want) {
             return Ok(p["id"].as_str().unwrap_or("").to_string());
@@ -340,8 +396,9 @@ impl Core {
             .iter()
             .filter(|p| {
                 let id = p["id"].as_str().unwrap_or("");
+                let sub = id.split_once(':').map(|(_, s)| s);
                 !key.is_empty()
-                    && (config::slug(p["name"].as_str().unwrap_or("")) == key || id.strip_prefix("grok:") == Some(key.as_str()))
+                    && (config::slug(p["name"].as_str().unwrap_or("")) == key || sub == Some(key.as_str()))
             })
             .collect();
         match hits.len() {
@@ -556,7 +613,22 @@ impl Core {
         // The wake runs as a background task, so this must be called inside the async runtime. Checking
         // first means a caller outside it gets an error instead of a ticket that is never woken.
         let rt = tokio::runtime::Handle::try_current().map_err(|_| anyhow!("internal error: asking an agent must run inside the async runtime"))?;
-        let to = self.resolve_agent(to)?;
+        let parent_sess = ctx
+            .parent
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| self.vault.ticket(p).ok().flatten())
+            .and_then(|t| t["sessionId"].as_str().map(String::from));
+        let preset_sess_hint = match &preset {
+            Some(Pick::Continue { session, .. }) => Some(session.as_str()),
+            _ => parent_sess.as_deref(),
+        };
+        let to_clean = to.trim().trim_start_matches('@');
+        let to = if opts.profile_confirmed && self.vault.is_agent(to_clean) {
+            to_clean.to_string()
+        } else {
+            self.resolve_agent_in(to, preset_sess_hint)?
+        };
         let to = to.as_str();
         // A note may go to another chat of the same agent (notes.rs checks it isn't the caller's own thread).
         if to == ctx.agent && !opts.note {
@@ -564,7 +636,7 @@ impl Core {
         }
         let then = match then {
             Some(t) if !t.is_empty() && t != "none" => {
-                let t = self.resolve_agent(&t).map_err(|e| anyhow!("invalid 'then' target: {e}"))?;
+                let t = self.resolve_agent_in(&t, preset_sess_hint).map_err(|e| anyhow!("invalid 'then' target: {e}"))?;
                 if t == to {
                     bail!("invalid 'then' target '{t}'");
                 }
@@ -707,12 +779,21 @@ impl Core {
         }
 
         let ticket = self.vault.create_ticket(&sess, &room, &ctx.agent, to, question, hop, then.as_deref(), read_only)?;
+        if opts.plan_mode {
+            let _ = self.vault.set_ticket_plan_mode(&ticket, true);
+        }
+        if let Some(m) = opts.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.vault.set_ticket_model(&ticket, Some(m))?;
+        }
+        if read_only && self.vault.approval(&sess)?.is_none() {
+            let _ = self.vault.set_approval(&sess, "plan_only", None, None, None, None);
+        }
         self.vault.record_decision(&ctx.agent, Some(&room), Some(&sess), outcome, reason, &evidence, elapsed(), Some(&ticket), None)?;
         // The product this agent is on now (used when it asks from a non-project folder).
         if self.vault.is_agent(&ctx.agent) && !pinned && !opts.note {
             self.vault.set_setting(&format!("agent.{}.room", ctx.agent), &room)?;
         }
-        let msg = self.vault.add_message(&sess, &room, &ctx.agent, Some(to), "a2a_request", question, None, Some(&ticket))?;
+        let msg = self.vault.add_message_with_model(&sess, &room, &ctx.agent, Some(to), "a2a_request", question, None, Some(&ticket), opts.model.as_deref())?;
         if let Some(mid) = msg["id"].as_str() {
             crate::media::link(&self.vault, &opts.attachments, mid)?;
         }
@@ -777,6 +858,36 @@ impl Core {
                   "note": "Answered from AgentMux's record of this thread; no agent was woken. Say \"run it again\" for a fresh check."}))
     }
 
+    fn wants_worktree(&self, t: &Value) -> bool {
+        if t["approved"] != true {
+            return true;
+        }
+        let sess = t["sessionId"].as_str().unwrap_or("");
+        self.vault
+            .approval(sess)
+            .ok()
+            .flatten()
+            .and_then(|a| a["state"].as_str().map(String::from))
+            .as_deref()
+            != Some("approved_inplace")
+    }
+
+    fn ticket_permissions(&self, t: &Value, r: &Value) -> (bool, bool) {
+        let from = t["from"].as_str().unwrap_or("");
+        let sess = t["sessionId"].as_str().unwrap_or("");
+        if t["approved"] == true {
+            let state = self.vault.approval(sess).ok().flatten().and_then(|a| a["state"].as_str().map(String::from));
+            return match state.as_deref() {
+                Some("approved_worktree") => (true, false),
+                Some("approved_inplace") => (r["allowEdits"].as_bool().unwrap_or(false), false),
+                _ => (false, true),
+            };
+        }
+        let restricted = t["readOnly"] != false || crate::providers::remote_access(from);
+        let allow = r["allowEdits"].as_bool().unwrap_or(false) && !restricted;
+        (allow, restricted)
+    }
+
     async fn run_ticket(self: Arc<Self>, ticket_id: String) {
         let Ok(Some(t)) = self.vault.ticket(&ticket_id) else { return };
         let to = t["to"].as_str().unwrap_or("").to_string();
@@ -807,6 +918,10 @@ impl Core {
             self.wake_webhook(&ticket_id, &t).await;
             return;
         }
+        if kind == "api" {
+            self.wake_api(&ticket_id, &t).await;
+            return;
+        }
         if kind != "cli" {
             // Inbox-only: the recipient picks this up via mux_inbox on its next turn.
             return;
@@ -815,10 +930,9 @@ impl Core {
         let r = self.vault.room(&room).ok().flatten().unwrap_or(json!({}));
         let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
         // A question that descends from a cloud bot (directly, through a `then` handoff, or asked by an
-        // agent woken for such a ticket) never wakes an agent with edit rights, even in a product room
-        // that allows edits (docs/grok.md: agents a bot wakes stay read-only).
-        let restricted = t["readOnly"] != false || crate::providers::remote_access(&from);
-        let allow = r["allowEdits"].as_bool().unwrap_or(false) && !restricted;
+        // agent woken for such a ticket) never wakes an agent with edit rights unless explicitly
+        // approved via mux_approve (Phase 2).
+        let (allow, restricted) = self.ticket_permissions(&t, &r);
         // A restricted ticket only wakes an agent whose CLI really runs read-only (a custom adapter
         // needs `read_only_args`); a prompt asking it not to edit isn't enough.
         if restricted && !crate::providers::get(&to).is_some_and(|p| p.enforces_read_only()) {
@@ -840,10 +954,11 @@ impl Core {
             ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
             ("AGENTMUX_AGENT".to_string(), to.clone()),
         ];
+        env.extend(crate::auth::profile_env(&self.vault, &to));
         // A run that may edit works in the thread's own git worktree, never your checkout, and its
         // git refuses commit and push (milestone 4, `checkout.rs`).
         let (mut cwd, mut checkout) = (ws.clone(), None);
-        if allow {
+        if allow && self.wants_worktree(&t) {
             let lease = config::wake_timeout_secs() as i64 + 120;
             match crate::checkout::prepare(&self.vault, t["sessionId"].as_str().unwrap_or(""), &ws, &ticket_id, lease) {
                 Ok(Some(co)) => {
@@ -863,33 +978,79 @@ impl Core {
                 }
             }
         }
+        if let Err(e) = wakers::preflight_auth_with_env(&to, &env).await {
+            let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
+            return;
+        }
         // Agents whose fresh runs get an AgentMux session id: remembered for the thread, so its next
         // question resumes this session instead of starting over.
-        let wake_session = crate::resume::owns_fresh_sessions(&to).then(crate::providers::chat_hook::wake_session_id);
+        let wake_session = if crate::providers::family_of(&to) == "cursor" {
+            if crate::providers::cursor::binary().is_some() {
+                match crate::providers::cursor::Cursor::create_chat_with_env(&cwd, &env).await {
+                    Ok(id) => Some(id),
+                    Err(e) if wakers::is_signed_out(&e.to_string()) => {
+                        let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
+                        return;
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            crate::resume::owns_fresh_sessions(&to).then(crate::providers::chat_hook::wake_session_id)
+        };
         if let Some(id) = &wake_session {
             env.push(("AGENTMUX_WAKE_SESSION".to_string(), id.clone()));
         }
+        let model = t["model"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .or_else(|| {
+                let role = if allow { "execute" } else { "plan" };
+                self.vault.setting(&format!("model.{to}.{role}")).ok().flatten().filter(|s| !s.trim().is_empty())
+            });
         let run = self.vault.record_run(&ticket_id, &to, "fresh", wake_session.as_deref(), "no resumable conversation linked to this thread").ok();
-        let outcome = wakers::run_wake(&to, &prompt, &cwd, allow, restricted, &env, Some((&self.vault, "worker_start"))).await;
+        let outcome = wakers::run_wake_with_model(&to, &prompt, &cwd, allow, restricted, model.as_deref(), &env, Some((&self.vault, "worker_start"))).await;
         let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, &ticket_id));
         // The project's own rules check (`.agentmux/check`), on what the run changed.
+        let run_check = self.vault.setting("worktree.run_project_check").ok().flatten().as_deref() != Some("off");
         let check = match (&checkout, &files) {
-            (Some(co), Some(f)) if !f.is_empty() => {
+            (Some(co), Some(f)) if run_check && !f.is_empty() => {
                 let (co, f) = (co.path.clone(), f.clone());
                 let c = crate::checkout::Checkout { path: co, branch: checkout.as_ref().unwrap().branch.clone(), env: vec![] };
                 tokio::task::spawn_blocking(move || crate::checkout::project_check(&c, &f)).await.ok().flatten()
             }
             _ => None,
         };
-        let worktree = checkout.as_ref().map(|co| json!({"worktree": co.path, "branch": co.branch, "filesChanged": files,
+        let mut worktree = checkout.as_ref().map(|co| json!({"worktree": co.path, "branch": co.branch, "filesChanged": files,
             "projectCheck": check.as_ref().map(|(ok, out)| json!({"passed": ok, "output": out}))}));
         match outcome {
-            Ok(text) => {
+            Ok(raw_text) => {
+                let fam = crate::providers::family_of(&to);
+                let (text, json_sid, usage) = if fam == "cursor" {
+                    let ((t, u), sid) = crate::resume::parse_cursor_json(&raw_text);
+                    (if t.is_empty() { raw_text } else { t }, sid, u)
+                } else if fam == "hermes" {
+                    let ((t, u), sid) = crate::resume::parse_hermes_json(&raw_text);
+                    (if t.is_empty() { raw_text } else { t }, sid, u)
+                } else {
+                    (raw_text, None, Value::Null)
+                };
                 if let Some(run) = run {
-                    let _ = self.vault.end_run(run, true, &worktree.clone().unwrap_or(Value::Null));
+                    let mut meta = worktree.take().unwrap_or(Value::Null);
+                    if !usage.is_null() {
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.insert("usage".into(), usage);
+                        } else {
+                            meta = usage;
+                        }
+                    }
+                    let _ = self.vault.end_run(run, true, &meta);
                 }
-                if let Some(id) = &wake_session {
-                    let _ = self.vault.link_native(&to, id, &cwd, t["sessionId"].as_str().unwrap_or(""));
+                if let Some(id) = json_sid.as_deref().or(wake_session.as_deref()) {
+                    let _ = self.vault.link_native(&to, id, &ws, t["sessionId"].as_str().unwrap_or(""));
                 }
                 let (mut text, mut result) = crate::brief::parse_result(&text);
                 if let Some((false, out)) = &check {
@@ -917,25 +1078,78 @@ impl Core {
         let from = t["from"].as_str().unwrap_or("");
         let room = t["roomId"].as_str().unwrap_or("");
         let r = self.vault.room(room).ok().flatten().unwrap_or(json!({}));
-        let restricted = t["readOnly"] != false || crate::providers::remote_access(from);
-        let allow = r["allowEdits"].as_bool().unwrap_or(false) && !restricted;
+        let (allow, _restricted) = self.ticket_permissions(t, &r);
         let thread = self.vault.session_title(t["sessionId"].as_str().unwrap_or("")).ok().flatten().unwrap_or_default();
-        let prompt = crate::resume::prompt(t, &thread, !allow);
-        let Some(spec) = crate::resume::spec(link, &prompt, allow) else {
-            let _ = self.vault.record_run(ticket_id, to, "skipped-resume", Some(&link.native_id), "the CLI to resume it wasn't found");
-            return false;
-        };
-        let Ok(run) = self.vault.record_run(ticket_id, to, "resumed", Some(&link.native_id), "the thread is linked to this conversation") else { return false };
-        let _ = self.vault.set_ticket_status(ticket_id, "running");
-        self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room, "resumed": link.native_id}));
-        let env = vec![
+        let delta = crate::brief::build_delta(&self.vault, t, &r).ok().flatten();
+        let mut prompt = crate::resume::prompt_with_delta(t, &thread, !allow, delta.as_deref());
+        let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
+        let base_cwd = if Path::new(&link.cwd).is_dir() { link.cwd.clone() } else { ws.clone() };
+        let mut env = vec![
             ("AGENTMUX_TICKET".to_string(), ticket_id.to_string()),
             ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
             ("AGENTMUX_AGENT".to_string(), to.to_string()),
         ];
-        let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
-        let cwd = if Path::new(&link.cwd).is_dir() { link.cwd.clone() } else { ws };
-        match wakers::run_spec(to, spec, &cwd, &env, Some((&self.vault, "worker_start"))).await {
+        env.extend(crate::auth::profile_env(&self.vault, to));
+        let (mut cwd, mut checkout) = (base_cwd.clone(), None);
+        if allow && self.wants_worktree(t) {
+            let lease = config::wake_timeout_secs() as i64 + 120;
+            match crate::checkout::prepare(&self.vault, t["sessionId"].as_str().unwrap_or(""), &ws, ticket_id, lease) {
+                Ok(Some(co)) => {
+                    cwd = co.path.to_string_lossy().to_string();
+                    env.extend(co.env.clone());
+                    prompt.push_str(&format!(
+                        "\n(You are working in this thread's own git worktree, {} on branch {}. Your changes stay there for the developer to review and commit: don't commit or push.)\n",
+                        co.path.display(),
+                        co.branch
+                    ));
+                    checkout = Some(co);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = self.finish(ticket_id, "failed", &format!("couldn't prepare a worktree for this run: {e}"), None);
+                    return true;
+                }
+            }
+        }
+        let mut effective_link = link.clone();
+        effective_link.cwd = cwd.clone();
+        let model_owned = t["model"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .or_else(|| {
+                let role = if allow { "execute" } else { "plan" };
+                self.vault.setting(&format!("model.{to}.{role}")).ok().flatten().filter(|s| !s.trim().is_empty())
+            });
+        let Some(spec) = crate::resume::spec(&effective_link, &prompt, allow, model_owned.as_deref()) else {
+            if let Some(co) = &checkout {
+                let _ = crate::checkout::finish(&self.vault, co, ticket_id);
+            }
+            let _ = self.vault.record_run(ticket_id, to, "skipped-resume", Some(&link.native_id), "the CLI to resume it wasn't found");
+            return false;
+        };
+        let Ok(run) = self.vault.record_run(ticket_id, to, "resumed", Some(&link.native_id), "the thread is linked to this conversation") else {
+            if let Some(co) = &checkout {
+                let _ = crate::checkout::finish(&self.vault, co, ticket_id);
+            }
+            return false;
+        };
+        let _ = self.vault.set_ticket_status(ticket_id, "running");
+        self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room, "resumed": link.native_id}));
+        let outcome = wakers::run_spec(to, spec, &cwd, &env, Some((&self.vault, "worker_start"))).await;
+        let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, ticket_id));
+        let run_check = self.vault.setting("worktree.run_project_check").ok().flatten().as_deref() != Some("off");
+        let check = match (&checkout, &files) {
+            (Some(co), Some(f)) if run_check && !f.is_empty() => {
+                let c = crate::checkout::Checkout { path: co.path.clone(), branch: co.branch.clone(), env: vec![] };
+                let f_owned = f.clone();
+                tokio::task::spawn_blocking(move || crate::checkout::project_check(&c, &f_owned)).await.ok().flatten()
+            }
+            _ => None,
+        };
+        let worktree = checkout.as_ref().map(|co| json!({"worktree": co.path, "branch": co.branch, "filesChanged": files,
+            "projectCheck": check.as_ref().map(|(ok, out)| json!({"passed": ok, "output": out}))}));
+        match outcome {
             Ok(out) => {
                 let (text, usage) = crate::resume::parse(to, &out);
                 if text.trim().is_empty() {
@@ -943,10 +1157,25 @@ impl Core {
                     let _ = self.vault.set_ticket_status(ticket_id, "pending");
                     return false;
                 }
-                let _ = self.vault.end_run(run, true, &usage);
+                let mut meta = worktree.unwrap_or(Value::Null);
+                if !usage.is_null() {
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("usage".into(), usage);
+                    } else {
+                        meta = usage;
+                    }
+                }
+                let _ = self.vault.end_run(run, true, &meta);
                 // Used just now: keeps an AgentMux-owned session within its resume window.
                 let _ = self.vault.link_native(to, &link.native_id, &link.cwd, t["sessionId"].as_str().unwrap_or(""));
-                let (text, result) = crate::brief::parse_result(&text);
+                let (mut text, mut result) = crate::brief::parse_result(&text);
+                if let Some((false, out)) = &check {
+                    text.push_str(&format!("\n\n⚠ The project's check (.agentmux/check) failed on these changes:\n{out}"));
+                    if let Some(r) = result.as_mut() {
+                        r["outcome"] = json!("partial");
+                        r["summary"] = json!(format!("{} (project check failed)", r["summary"].as_str().unwrap_or("")));
+                    }
+                }
                 let _ = self.finish_with_result(ticket_id, "answered", &text, None, &[], result);
                 true
             }
@@ -974,18 +1203,31 @@ impl Core {
     /// Learn which Codex conversation an agent is: after it answered (or asked) `ticket`, that id is
     /// in its session file. Retried a few times, since Codex writes the file as it goes.
     pub fn learn_link(self: &Arc<Self>, agent: &str, ticket: &str) {
-        if agent != "chatgpt" {
+        if crate::providers::family_of(agent) != "chatgpt" {
             return; // Claude Code chats are linked by its hook.
         }
         let Ok(Some(t)) = self.vault.ticket(ticket) else { return };
         let Some(session) = t["sessionId"].as_str().map(String::from) else { return };
+        let codex_dir = self
+            .vault
+            .providers()
+            .ok()
+            .and_then(|ps| ps.into_iter().find(|p| p["id"] == agent))
+            .and_then(|p| p["profileDir"].as_str().map(std::path::PathBuf::from));
         let (core, ticket, agent) = (self.clone(), ticket.to_string(), agent.to_string());
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
         rt.spawn(async move {
             for wait in [0u64, 3, 10, 30] {
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 let needle = ticket.clone();
-                let found = tokio::task::spawn_blocking(move || crate::resume::find_codex_session(&needle, Duration::from_secs(6 * 3600))).await.ok().flatten();
+                let dir_opt = codex_dir.clone();
+                let found = tokio::task::spawn_blocking(move || match dir_opt {
+                    Some(d) => crate::resume::find_codex_session_in(&d, &needle, Duration::from_secs(6 * 3600)),
+                    None => crate::resume::find_codex_session(&needle, Duration::from_secs(6 * 3600)),
+                })
+                .await
+                .ok()
+                .flatten();
                 if let Some(s) = found {
                     let _ = core.vault.link_native(&agent, &s.id, &s.cwd, &session);
                     tracing::info!("linked @{agent}'s conversation {} to thread {session}", s.id);
@@ -1057,6 +1299,132 @@ impl Core {
         }
     }
 
+    /// Run a direct HTTP API / Subscription provider (`nous`, `deepseek`, `minimax`, `openrouter`, `zai`, `kimi`)
+    /// through the shared Native Rust Agentic Runner (`api_runner.rs`).
+    async fn wake_api(self: &Arc<Self>, ticket_id: &str, t: &Value) {
+        let to = t["to"].as_str().unwrap_or("").to_string();
+        let from = t["from"].as_str().unwrap_or("").to_string();
+        let room_id = t["roomId"].as_str().unwrap_or("").to_string();
+        let r = self.vault.room(&room_id).ok().flatten().unwrap_or(json!({}));
+        let base_ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
+        let (allow, restricted) = self.ticket_permissions(t, &r);
+        if restricted && !crate::providers::get(&to).is_some_and(|p| p.enforces_read_only()) {
+            let _ = self.finish(ticket_id, "failed", &format!("@{to} cannot run read-only for this request."), None);
+            return;
+        }
+
+        let prompt = match crate::brief::build(&self.vault, t, &r, allow) {
+            Ok(b) => b.text(),
+            Err(e) => {
+                let _ = self.finish(ticket_id, "failed", &e.to_string(), None);
+                return;
+            }
+        };
+
+        let model = t["model"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .or_else(|| {
+                let role = if allow { "execute" } else { "plan" };
+                self.vault.setting(&format!("model.{to}.{role}")).ok().flatten().filter(|s| !s.trim().is_empty())
+            });
+
+        let Some(provider) = crate::providers::get(&to) else {
+            let _ = self.finish(ticket_id, "failed", &format!("unknown provider @{to}"), None);
+            return;
+        };
+        let Some(spec) = provider.api_spec(&self.vault, &to, model.as_deref()) else {
+            let _ = self.finish(
+                ticket_id,
+                "failed",
+                &format!("@{to} has no active API key or OAuth token — configure it in Settings → Agents & Models."),
+                None,
+            );
+            return;
+        };
+
+        let _ = self.vault.set_ticket_status(ticket_id, "running");
+        self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room_id}));
+
+        let (mut cwd, mut checkout) = (base_ws.clone(), None);
+        if allow && self.wants_worktree(t) {
+            let lease = config::wake_timeout_secs() as i64 + 120;
+            match crate::checkout::prepare(&self.vault, t["sessionId"].as_str().unwrap_or(""), &base_ws, ticket_id, lease) {
+                Ok(Some(co)) => {
+                    cwd = co.path.to_string_lossy().to_string();
+                    checkout = Some(co);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = self.finish(ticket_id, "failed", &format!("couldn't prepare a worktree for this run: {e}"), None);
+                    return;
+                }
+            }
+        }
+
+        let run = self
+            .vault
+            .record_run(ticket_id, &to, "api", Some(&spec.model), "direct API agentic runner")
+            .ok();
+        let ctx = CallerCtx {
+            agent: to.clone(),
+            cwd: cwd.clone(),
+            hop: t["hop"].as_i64().unwrap_or(1),
+            parent: Some(ticket_id.to_string()),
+        };
+        let outcome = crate::api_runner::run_api_ticket(self, &spec, &ctx, &cwd, &prompt, allow).await;
+        let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, ticket_id));
+        let run_check = self.vault.setting("worktree.run_project_check").ok().flatten().as_deref() != Some("off");
+        let check = match (&checkout, &files) {
+            (Some(co), Some(f)) if run_check && !f.is_empty() => {
+                let c = crate::checkout::Checkout { path: co.path.clone(), branch: co.branch.clone(), env: vec![] };
+                let f_owned = f.clone();
+                tokio::task::spawn_blocking(move || crate::checkout::project_check(&c, &f_owned)).await.ok().flatten()
+            }
+            _ => None,
+        };
+        let mut worktree = checkout.as_ref().map(|co| {
+            json!({
+                "worktree": co.path,
+                "branch": co.branch,
+                "filesChanged": files,
+                "projectCheck": check.as_ref().map(|(ok, out)| json!({"passed": ok, "output": out}))
+            })
+        });
+
+        match outcome {
+            Ok((raw_text, usage)) => {
+                if let Some(run) = run {
+                    let mut meta = worktree.take().unwrap_or(Value::Null);
+                    if !usage.is_null() {
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.insert("usage".into(), usage);
+                        } else {
+                            meta = usage;
+                        }
+                    }
+                    let _ = self.vault.end_run(run, true, &meta);
+                }
+                let (mut text, mut result) = crate::brief::parse_result(&raw_text);
+                if let Some((false, out)) = &check {
+                    text.push_str(&format!("\n\n⚠ The project's check (.agentmux/check) failed on these changes:\n{out}"));
+                    if let Some(r) = result.as_mut() {
+                        r["outcome"] = json!("partial");
+                        r["summary"] = json!(format!("{} (project check failed)", r["summary"].as_str().unwrap_or("")));
+                    }
+                }
+                let _ = self.finish_with_result(ticket_id, "answered", &text, None, &[], result);
+            }
+            Err(e) => {
+                if let Some(run) = run {
+                    let _ = self.vault.end_run(run, false, &json!({"error": crate::memory::clip(&e.to_string(), 300)}));
+                }
+                let _ = self.finish(ticket_id, "failed", &e.to_string(), None);
+            }
+        }
+    }
+
     /// Record the answer (first answer wins), notify waiters, and run any `then` handoff.
     pub fn finish(self: &Arc<Self>, ticket_id: &str, status: &str, text: &str, code: Option<&str>) -> Result<bool> {
         self.finish_with(ticket_id, status, text, code, &[])
@@ -1087,6 +1455,13 @@ impl Core {
             t["roomId"].as_str().unwrap_or("").to_string(),
             t["sessionId"].as_str().unwrap_or("").to_string(),
         );
+        if t["approved"] == true && matches!(status, "answered" | "failed") && t["jobId"].is_null() {
+            let _ = self.vault.revert_approval_to_plan(&sess);
+        } else if t["readOnly"] == true && status == "answered" && t["jobId"].is_null() {
+            if self.vault.approval(&sess)?.is_none_or(|a| a["state"] == "plan_only") {
+                let _ = self.vault.set_approval(&sess, "awaiting_approval", None, None, None, None);
+            }
+        }
         let kind = if status == "answered" { "a2a_reply" } else { "system" };
         let sender = if status == "answered" { to.as_str() } else { "agentmux" };
         let body = match status {
@@ -1094,11 +1469,44 @@ impl Core {
             "expired" => format!("@{to} has not answered yet: {text}"),
             _ => format!("@{to} could not answer: {text}"),
         };
-        let msg = self.vault.add_message(&sess, &room, sender, Some(&from), kind, &body, code, Some(ticket_id))?;
+        let msg_model = t["model"].as_str().filter(|_| status == "answered");
+        let msg = self.vault.add_message_with_model(&sess, &room, sender, Some(&from), kind, &body, code, Some(ticket_id), msg_model)?;
         if let Some(mid) = msg["id"].as_str() {
             crate::media::link(&self.vault, attachments, mid)?;
         }
         let _ = self.vault.touch_provider(&to);
+        if let Ok(settled) = self.vault.settle_ui_state_for_ticket(ticket_id, status, Some(&crate::memory::clip(text, 240))) {
+            for (mid, bidx, ui_status) in settled {
+                self.emit("ui_state", json!({"messageId": mid, "blockIndex": bidx, "status": ui_status, "ticketId": ticket_id, "sessionId": sess}));
+            }
+        }
+        if status == "answered" && t["planMode"] == true && !self.vault.plan_exists_for_ticket(ticket_id).unwrap_or(false) {
+            let topic_hint = self.vault.session_title(&sess).ok().flatten();
+            if let Some(ext) = crate::plans::extract_plan_from_reply(text, topic_hint.as_deref()) {
+                if let Ok(plan) = self.vault.save_plan(
+                    &sess,
+                    &ext.title,
+                    &ext.overview,
+                    &ext.body_md,
+                    Some(&to),
+                    t["model"].as_str(),
+                    None,
+                    None,
+                    &ext.goals,
+                    &ext.todos,
+                    &ext.questions,
+                    &to,
+                    Some(ticket_id),
+                ) {
+                    self.emit("plan", json!({
+                        "sessionId": sess,
+                        "planId": plan["id"],
+                        "action": "created",
+                        "needsClarification": plan["status"] == "needs_clarification",
+                    }));
+                }
+            }
+        }
         self.emit("message", msg);
         if status == "answered" {
             self.notify_thread(&sess, &room, &to, Some(&from), text)?;
@@ -1111,8 +1519,19 @@ impl Core {
                 tracing::warn!("couldn't link the answer to note {ticket_id} back to its thread: {e}");
             }
         }
-        if matches!(status, "answered" | "failed") && from != to {
+        if let Some(job_id) = t["jobId"].as_str() {
+            self.on_job_ticket_settled(job_id);
+        } else if matches!(status, "answered" | "failed") && from != to {
             self.wake_asker(ticket_id, &from, &to, status, &body);
+        }
+        if matches!(status, "answered" | "failed") {
+            let ws = self.vault.room(&room).ok().flatten().and_then(|r| r["workspacePath"].as_str().map(String::from)).unwrap_or_default();
+            if self.vault.setting("memory.extract_facts").ok().flatten().as_deref() != Some("off") {
+                self.record_turn_facts(&sess, &room, &t, status, text, result.as_ref(), &ws);
+            }
+            if status == "answered" {
+                let _ = self.vault.advance_participant_cursor(&sess, &to);
+            }
         }
 
         if status == "answered" {
@@ -1227,13 +1646,129 @@ impl Core {
 
     /// Drive a queued "dispatch" effect: claim it with a lease covering the longest wake, run the
     /// ticket (resume, webhook, CLI or inbox), and record that it ran.
-    async fn drive_dispatch(self: Arc<Self>, eid: i64, ticket: String) {
+    pub(crate) async fn drive_dispatch(self: Arc<Self>, eid: i64, ticket: String) {
         let lease = config::wake_timeout_secs().max(config::webhook_timeout_secs()) as i64 + 120;
         if !self.vault.effect_claim(eid, owner(), lease).unwrap_or(false) {
             return;
         }
         self.clone().run_ticket(ticket).await;
         let _ = self.vault.effect_finish(eid, owner(), "done", "");
+    }
+
+    fn short_git_head(dir: &str) -> Option<String> {
+        if dir.trim().is_empty() {
+            return None;
+        }
+        std::process::Command::new("git")
+            .args(["-C", dir, "rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn record_turn_facts(&self, session_id: &str, room_id: &str, ticket: &Value, status: &str, text: &str, result: Option<&Value>, ws: &str) {
+        let wt = self.vault.approval(session_id).ok().flatten().and_then(|a| a["worktreePath"].as_str().map(String::from));
+        let head = Self::short_git_head(wt.as_deref().unwrap_or(ws));
+        let h = head.as_deref();
+        if status == "failed" {
+            let to = ticket["to"].as_str().unwrap_or("");
+            let _ = self.vault.record_thread_fact(session_id, room_id, "blocker", &format!("@{to} failed: {}", crate::memory::clip(text, 280)), h);
+            return;
+        }
+        if status != "answered" {
+            return;
+        }
+        let summary = result.and_then(|r| r["summary"].as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(text);
+        if ticket["readOnly"] == true {
+            let _ = self.vault.record_thread_fact(session_id, room_id, "plan", summary, h);
+        } else if let Some(r) = result {
+            let outcome = r["outcome"].as_str().unwrap_or("info");
+            let ver = r["verification"].as_str().unwrap_or("reported");
+            let _ = self.vault.record_thread_fact(session_id, room_id, "result", &format!("{outcome} ({ver}): {}", crate::memory::clip(summary, 320)), h);
+            if let Some(files) = r["evidence"]["files_changed"].as_array().filter(|a| !a.is_empty()) {
+                let list: Vec<&str> = files.iter().filter_map(|v| v.as_str()).take(10).collect();
+                if !list.is_empty() {
+                    let _ = self.vault.record_thread_fact(session_id, room_id, "artifact", &format!("files_changed: {}", list.join(", ")), h);
+                }
+            }
+        }
+    }
+
+    fn on_job_ticket_settled(self: &Arc<Self>, job_id: &str) {
+        let Ok(Some((just_settled, job))) = self.vault.sync_job_from_tickets(job_id) else {
+            return;
+        };
+        if !just_settled {
+            return;
+        }
+        let sess = job["sessionId"].as_str().unwrap_or("");
+        let room = job["roomId"].as_str().unwrap_or("");
+        let mode = job["mode"].as_str().unwrap_or("plan");
+        let status = job["status"].as_str().unwrap_or("");
+        if mode == "execute" {
+            let _ = self.vault.revert_approval_to_plan(sess);
+        } else if mode == "plan" && status == "awaiting_approval" {
+            let _ = self.vault.set_approval(sess, "awaiting_approval", None, None, None, None);
+        }
+        let tasks = job["tasks"].as_array().map(|a| a.len()).unwrap_or(0);
+        let ws = self.vault.room(room).ok().flatten().and_then(|r| r["workspacePath"].as_str().map(String::from)).unwrap_or_default();
+        let wt = self.vault.approval(sess).ok().flatten().and_then(|a| a["worktreePath"].as_str().map(String::from));
+        let head = Self::short_git_head(wt.as_deref().unwrap_or(&ws));
+        let kind = if mode == "plan" { "plan" } else { "result" };
+        let title = job["title"].as_str().unwrap_or("multi-task job");
+        let _ = self.vault.record_thread_fact(sess, room, kind, &format!("job {job_id} ({title}, {tasks} tasks): {status}"), head.as_deref());
+        let from = job["from"].as_str().unwrap_or("").to_string();
+        let webhook = self
+            .vault
+            .providers()
+            .ok()
+            .into_iter()
+            .flatten()
+            .find(|p| p["id"] == from)
+            .is_some_and(|p| p["wakeKind"] == "webhook");
+        let (Ok(rt), true) = (tokio::runtime::Handle::try_current(), webhook) else { return };
+        let Ok((eid, fresh)) = self
+            .vault
+            .effect_enqueue("job_notify", job_id, &format!("job_notify:{job_id}"))
+        else {
+            return;
+        };
+        if fresh {
+            let (core, jid) = (self.clone(), job_id.to_string());
+            rt.spawn(async move {
+                // Give a synchronous `mux_dispatch_job` / `mux_approve` caller a moment to collect.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                core.drive_job_notify(eid, jid).await;
+            });
+        }
+    }
+
+    pub(crate) async fn drive_job_notify(self: Arc<Self>, eid: i64, job_id: String) {
+        if !self.vault.effect_claim(eid, owner(), 300).unwrap_or(false) {
+            return;
+        }
+        let Some(job) = self.vault.job(&job_id).ok().flatten() else {
+            let _ = self.vault.effect_finish(eid, owner(), "failed", "unknown job");
+            return;
+        };
+        let from = job["from"].as_str().unwrap_or("").to_string();
+        let Some((url, key, ctx, bot)) = crate::jobs::job_webhook_notice(&self, &job, &from) else {
+            let _ = self.vault.effect_finish(eid, owner(), "done", "nothing to send or already delivered");
+            return;
+        };
+        match webhook::post(&url, &key, &ctx).await {
+            Ok(_) => {
+                self.vault.bump("bot_notify");
+                let _ = self.vault.effect_finish(eid, owner(), "done", "posted");
+                tracing::info!("woke @{bot} once with consolidated report for job {job_id}");
+            }
+            Err(e) => {
+                let _ = self.vault.effect_finish(eid, owner(), "failed", &e.to_string());
+                tracing::warn!("could not wake @{bot} for job {job_id}: {e}");
+            }
+        }
     }
 
     /// The outbox after a restart (or a driver that died): an effect whose driver vanished before
@@ -1255,6 +1790,9 @@ impl Core {
                 }
                 ("notify", "queued") => {
                     rt.spawn(self.clone().drive_notify(id, ticket));
+                }
+                ("job_notify", "queued") => {
+                    rt.spawn(self.clone().drive_job_notify(id, ticket));
                 }
                 ("dispatch", _) => {
                     let started = self.vault.runs(&ticket).unwrap_or_default().iter().any(|r| r["mode"] != "skipped-resume")
@@ -1297,7 +1835,7 @@ impl Core {
         for t in self.vault.open_tickets().unwrap_or_default() {
             let (Some(id), Some(to), Some(made)) = (t["id"].as_str(), t["to"].as_str(), t["createdAt"].as_str()) else { continue };
             let window = match kinds.get(to).map(String::as_str) {
-                Some("cli") => config::wake_timeout_secs(),
+                Some("cli") | Some("api") => config::wake_timeout_secs(),
                 Some("webhook") => config::webhook_timeout_secs(),
                 _ => continue, // inbox-only agents answer whenever they next look
             };
@@ -1322,6 +1860,35 @@ impl Core {
         Ok(())
     }
 
+    /// Pre-flight health check before creating a ticket/wake. Rejects offline, broken, or
+    /// unauthenticated providers up front instead of creating doomed tickets.
+    pub async fn preflight_ping(self: &Arc<Self>, to: &str, profile_confirmed: bool, session_hint: Option<&str>) -> Result<()> {
+        if std::env::var("AGENTMUX_SKIP_PREFLIGHT_PING").ok().as_deref() == Some("1") {
+            return Ok(());
+        }
+        let clean = to.trim().trim_start_matches('@');
+        let resolved = if profile_confirmed && self.vault.is_agent(clean) {
+            clean.to_string()
+        } else {
+            match self.resolve_agent_in(to, session_hint) {
+                Ok(id) => id,
+                Err(_) => return Ok(()), // Let decision/resolve_agent_in produce the structured ambiguity/unknown error.
+            }
+        };
+        let h = crate::providers::ping_health(&self.vault, &resolved, false).await?;
+        self.emit("health", serde_json::to_value(&h)?);
+        if !h.reachable {
+            bail!("@{} is {} — {}", h.agent, h.status.replace('_', " "), h.detail);
+        }
+        Ok(())
+    }
+
+    /// Cancel an open (`pending` or `running`) ticket stuck waiting on an agent.
+    pub fn cancel_ticket(self: &Arc<Self>, ticket_id: &str) -> Result<bool> {
+        let ok = self.finish(ticket_id, "cancelled", "Cancelled by user.", None)?;
+        Ok(ok)
+    }
+
     /// Wait up to `wait_s` for a ticket to leave pending/running; returns its final or current state.
     pub async fn wait_ticket(&self, ticket_id: &str, wait_s: u64) -> Result<Value> {
         let n = self.notifier(ticket_id);
@@ -1339,5 +1906,627 @@ impl Core {
             // Poll at least once a second: notify_waiters() stores no permit.
             let _ = tokio::time::timeout(rem.min(Duration::from_secs(1)), n.notified()).await;
         }
+    }
+
+    /// Resolve a `thread` argument (`wsh_…` handle or `sess-…` id) into a session id.
+    /// Remote callers must pass a valid `wsh_…` thread handle bound to their agent id.
+    pub fn resolve_thread_ref(&self, caller: &str, thread_ref: &str) -> Result<String> {
+        let trimmed = thread_ref.trim();
+        if trimmed.starts_with("wsh_") {
+            if crate::providers::remote_access(caller) {
+                return crate::handles::verify(&self.vault, trimmed, caller);
+            }
+            return crate::handles::verify(&self.vault, trimmed, caller).or_else(|_| {
+                let body = trimmed.strip_prefix("wsh_").unwrap_or("");
+                let (sess, _) = body.rsplit_once('_').ok_or_else(|| anyhow!("malformed thread handle"))?;
+                if self.vault.session_room(sess)?.is_some() {
+                    Ok(sess.to_string())
+                } else {
+                    bail!("unknown thread '{trimmed}'")
+                }
+            });
+        }
+        if trimmed.starts_with("sess-") {
+            if crate::providers::remote_access(caller) {
+                bail!("invalid_thread_handle: remote callers must pass a thread handle (wsh_…)");
+            }
+            if self.vault.session_room(trimmed)?.is_some() {
+                return Ok(trimmed.to_string());
+            }
+            bail!("unknown session '{trimmed}'");
+        }
+        bail!("thread must be a thread handle (wsh_…) or session id (sess-…)")
+    }
+
+    /// Approve, reject, or revise a thread's proposed plan (`mux_approve`).
+    ///
+    /// - `action = "approve"`: provisions an isolated git worktree (unless `use_worktree == false`
+    ///   and the room explicitly permits in-place edits), transitions `am_approval.state` to
+    ///   `approved_worktree` (or `approved_inplace`), and wakes the thread's coding agent with
+    ///   edit rights, resuming its existing native session. Automatically reverts to `plan_only`
+    ///   once the approved ticket settles.
+    /// - `action = "revise"`: stays in `plan_only` and sends the revision instruction as a
+    ///   read-only planning turn.
+    /// - `action = "reject"`: marks the plan `rejected` without waking any worker.
+    pub async fn approve_thread(
+        self: &Arc<Self>,
+        ctx: &CallerCtx,
+        thread_ref: &str,
+        action: &str,
+        instruction: Option<&str>,
+        use_worktree: bool,
+        job_id: Option<&str>,
+        wait_s: u64,
+    ) -> Result<Value> {
+        if !matches!(action, "approve" | "reject" | "revise") {
+            bail!("action must be 'approve', 'reject', or 'revise'");
+        }
+        let sess = self.resolve_thread_ref(&ctx.agent, thread_ref)?;
+        let room = self.vault.session_room(&sess)?.ok_or_else(|| anyhow!("session {sess} has no room"))?;
+        let r = self.vault.room(&room)?.ok_or_else(|| anyhow!("unknown room {room}"))?;
+        let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
+
+        let latest = match self.vault.latest_ticket_in(&sess)? {
+            Some(lt) => self.vault.ticket(lt["id"].as_str().unwrap_or(""))?.or(Some(lt)),
+            None => None,
+        };
+        if let Some(t) = &latest {
+            if matches!(t["status"].as_str(), Some("pending") | Some("running")) {
+                bail!(
+                    "thread already has ticket {} in progress; wait for it to finish first",
+                    t["id"].as_str().unwrap_or("")
+                );
+            }
+        }
+
+        if action == "reject" {
+            self.vault.set_approval(&sess, "rejected", None, None, None, Some(&ctx.agent))?;
+            let head = Self::short_git_head(&ws);
+            let reason_txt = instruction.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("rejected by reviewer");
+            let _ = self.vault.record_thread_fact(&sess, &room, "decision", &format!("@{} rejected plan: {reason_txt}", ctx.agent), head.as_deref());
+            let note = match instruction.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(reason) => format!("@{} rejected the plan: {reason}", ctx.agent),
+                None => format!("@{} rejected the plan.", ctx.agent),
+            };
+            let msg = self.vault.add_message(&sess, &room, "agentmux", None, "system", &note, None, None)?;
+            self.emit("message", msg);
+            let _ = self.vault.export_markdown(&room);
+            return Ok(json!({
+                "status": "rejected",
+                "session": sess,
+                "room": room,
+                "approvalState": "rejected",
+            }));
+        }
+
+        // Check if this approval targets a multi-task plan job (either explicitly via `job_id` or
+        // implicitly because the latest ticket in the session belongs to a `plan` job).
+        let target_job = if let Some(jid) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let j = self.vault.job(jid)?.ok_or_else(|| anyhow!("unknown job '{jid}'"))?;
+            if j["sessionId"].as_str() != Some(sess.as_str()) {
+                bail!("job '{jid}' belongs to another thread");
+            }
+            Some(j)
+        } else if let Some(jid) = latest.as_ref().and_then(|t| t["jobId"].as_str()) {
+            self.vault.job(jid)?
+        } else {
+            None
+        };
+
+        if let Some(job) = target_job.filter(|j| j["mode"] == "plan") {
+            let tasks = job["tasks"].as_array().cloned().unwrap_or_default();
+            if !tasks.is_empty() {
+                let instr = instruction
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Plan approved. Proceed with implementation and run verification.");
+                if action == "revise" {
+                    let rev_instr = instruction
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow!("revise requires an instruction describing what to change in the plan"))?;
+                    self.vault.set_approval(&sess, "plan_only", None, None, None, Some(&ctx.agent))?;
+                    let specs: Vec<crate::jobs::JobTaskSpec> = tasks
+                        .iter()
+                        .map(|t| crate::jobs::JobTaskSpec {
+                            to: t["agent"].as_str().unwrap_or("").to_string(),
+                            title: t["title"].as_str().unwrap_or("").to_string(),
+                            question: format!("{rev_instr}\n\n(Revise your plan for: {})", t["title"].as_str().unwrap_or("")),
+                            model: t["model"].as_str().map(String::from),
+                        })
+                        .collect();
+                    return crate::jobs::dispatch_job(
+                        self,
+                        ctx,
+                        Some(&room),
+                        Some(thread_ref),
+                        None,
+                        "plan",
+                        job["title"].as_str(),
+                        specs,
+                        wait_s,
+                    )
+                    .await;
+                }
+                // action == "approve"
+                if !use_worktree && r["allowEdits"].as_bool() != Some(true) {
+                    bail!("in-place execution is disabled for this room (allowEdits = false); approve with use_worktree: true (default)");
+                }
+                let wt = if use_worktree {
+                    crate::worktree::ensure_worktree(&self.vault, Path::new(&ws), &sess)?
+                } else {
+                    None
+                };
+                let state = if use_worktree { "approved_worktree" } else { "approved_inplace" };
+                let wt_path = wt.as_ref().map(|(p, _)| p.to_string_lossy().to_string());
+                self.vault.set_approval(&sess, state, None, None, wt_path.as_deref(), Some(&ctx.agent))?;
+                let head = Self::short_git_head(wt_path.as_deref().unwrap_or(&ws));
+                let _ = self.vault.record_thread_fact(&sess, &room, "decision", &format!("@{} approved job execution ({state}): {instr}", ctx.agent), head.as_deref());
+                let specs: Vec<crate::jobs::JobTaskSpec> = tasks
+                    .iter()
+                    .map(|t| crate::jobs::JobTaskSpec {
+                        to: t["agent"].as_str().unwrap_or("").to_string(),
+                        title: t["title"].as_str().unwrap_or("").to_string(),
+                        question: format!("{instr}\n\n(Approved execution for task: {})", t["title"].as_str().unwrap_or("")),
+                        model: t["model"].as_str().map(String::from),
+                    })
+                    .collect();
+                return crate::jobs::dispatch_job(
+                    self,
+                    ctx,
+                    Some(&room),
+                    Some(thread_ref),
+                    None,
+                    "execute",
+                    job["title"].as_str(),
+                    specs,
+                    wait_s,
+                )
+                .await;
+            }
+        }
+
+        let target = latest
+            .as_ref()
+            .and_then(|t| {
+                t["to"]
+                    .as_str()
+                    .filter(|a| *a != ctx.agent.as_str())
+                    .or_else(|| t["from"].as_str().filter(|a| *a != ctx.agent.as_str()))
+                    .map(String::from)
+            })
+            .ok_or_else(|| anyhow!("no worker agent found on this thread; ask an agent to plan first"))?;
+
+        let (read_only, approved, approval_state, worktree_info, question) = if action == "revise" {
+            let instr = instruction
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("revise requires an instruction describing what to change in the plan"))?;
+            self.vault.set_approval(&sess, "plan_only", None, None, None, Some(&ctx.agent))?;
+            (true, false, "plan_only", None, instr.to_string())
+        } else {
+            // action == "approve"
+            if !use_worktree && r["allowEdits"].as_bool() != Some(true) {
+                bail!("in-place execution is disabled for this room (allowEdits = false); approve with use_worktree: true (default)");
+            }
+            let wt = if use_worktree {
+                crate::worktree::ensure_worktree(&self.vault, Path::new(&ws), &sess)?
+            } else {
+                None
+            };
+            let state = if use_worktree { "approved_worktree" } else { "approved_inplace" };
+            let wt_path = wt.as_ref().map(|(p, _)| p.to_string_lossy().to_string());
+            let plan_hash = latest
+                .as_ref()
+                .and_then(|t| t["answer"].as_str())
+                .map(|ans| {
+                    use sha2::{Digest, Sha256};
+                    let d = Sha256::digest(ans.as_bytes());
+                    d[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
+                });
+            let instr = instruction
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Plan approved. Proceed with implementation and run verification.");
+            self.vault.set_approval(
+                &sess,
+                state,
+                plan_hash.as_deref(),
+                None,
+                wt_path.as_deref(),
+                Some(&ctx.agent),
+            )?;
+            let head = Self::short_git_head(wt_path.as_deref().unwrap_or(&ws));
+            let _ = self.vault.record_thread_fact(&sess, &room, "decision", &format!("@{} approved execution ({state}): {instr}", ctx.agent), head.as_deref());
+            (false, true, state, wt, instr.to_string())
+        };
+
+        let hop = ctx.hop + 1;
+        if hop > config::MAX_HOPS {
+            bail!("hop limit ({}) reached", config::MAX_HOPS);
+        }
+        let ticket = self.vault.create_ticket(&sess, &room, &ctx.agent, &target, &question, hop, None, read_only)?;
+        if approved {
+            self.vault.set_ticket_approved(&ticket, true)?;
+            if let Some(a) = self.vault.approval(&sess)? {
+                let _ = self.vault.set_approval(
+                    &sess,
+                    approval_state,
+                    a["planHash"].as_str(),
+                    Some(&ticket),
+                    a["worktreePath"].as_str(),
+                    Some(&ctx.agent),
+                );
+            }
+        }
+        let msg = self.vault.add_message(&sess, &room, &ctx.agent, Some(&target), "a2a_request", &question, None, Some(&ticket))?;
+        self.emit("message", msg);
+        self.notify_thread(&sess, &room, &ctx.agent, Some(&target), &question)?;
+        self.emit("ticket", json!({"id": ticket, "status": "pending", "from": ctx.agent, "to": target, "room": room, "approved": approved}));
+        let _ = self.vault.export_markdown(&room);
+
+        let rt = tokio::runtime::Handle::try_current().map_err(|_| anyhow!("AgentMux requires an async runtime"))?;
+        let (eid, _) = self.vault.effect_enqueue("dispatch", &ticket, &format!("dispatch:{ticket}"))?;
+        rt.spawn(self.clone().drive_dispatch(eid, ticket.clone()));
+
+        if wait_s == 0 {
+            return Ok(json!({
+                "status": "pending",
+                "ticket": ticket,
+                "session": sess,
+                "room": room,
+                "to": target,
+                "approvalState": approval_state,
+                "worktree": worktree_info.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
+                "branch": worktree_info.as_ref().map(|(_, b)| b.clone()),
+            }));
+        }
+
+        let t = self.wait_ticket(&ticket, wait_s).await?;
+        let mut out = json!({
+            "status": t["status"],
+            "ticket": ticket,
+            "session": sess,
+            "room": room,
+            "to": target,
+            "approvalState": self.vault.approval(&sess)?.and_then(|a| a["state"].as_str().map(String::from)).unwrap_or_else(|| approval_state.to_string()),
+        });
+        if let Some(ans) = t["answer"].as_str() {
+            if t["status"] == "failed" {
+                out["error"] = json!(ans);
+            } else {
+                out["answer"] = json!(ans);
+            }
+        }
+        if let Some((wt_path, _branch)) = &worktree_info {
+            if let Ok(diff) = crate::worktree::worktree_diff_summary(wt_path) {
+                out["worktree"] = diff;
+            }
+        }
+        self.mark_delivered(&t)?;
+        Ok(out)
+    }
+
+    /// Execute a saved `.plan.md` plan inside an isolated git worktree (`"worktree"`),
+    /// directly in the room's workspace (`"inplace"`, requires `allowEdits` on the room),
+    /// or as a read-only plan review (`"review"`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_plan(
+        self: &Arc<Self>,
+        ctx: &CallerCtx,
+        plan_id: &str,
+        agent: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        params: Option<&Value>,
+        use_worktree: bool,
+        wait_s: u64,
+    ) -> Result<Value> {
+        self.execute_plan_with_mode(
+            ctx,
+            plan_id,
+            agent,
+            model,
+            reasoning_effort,
+            params,
+            if use_worktree { "worktree" } else { "review" },
+            wait_s,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_plan_with_mode(
+        self: &Arc<Self>,
+        ctx: &CallerCtx,
+        plan_id: &str,
+        agent: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        params: Option<&Value>,
+        mode: &str,
+        wait_s: u64,
+    ) -> Result<Value> {
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|_| anyhow!("internal error: executing a plan requires the async runtime"))?;
+        let plan = self
+            .vault
+            .get_plan(plan_id)?
+            .ok_or_else(|| anyhow!("unknown plan '{plan_id}'"))?;
+        let pending_q = plan["questions"]
+            .as_array()
+            .map(|qs| qs.iter().filter(|q| q["status"] == "pending").count())
+            .unwrap_or(0);
+        if pending_q > 0 {
+            bail!("resolve or skip all {pending_q} open plan question(s) before implementing this plan");
+        }
+        let sess = plan["sessionId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("plan has no session"))?
+            .to_string();
+        let room = self
+            .vault
+            .session_room(&sess)?
+            .ok_or_else(|| anyhow!("session {sess} has no room"))?;
+        let r = self.vault.room(&room)?.ok_or_else(|| anyhow!("unknown room {room}"))?;
+        let ws = r["workspacePath"].as_str().unwrap_or("").to_string();
+
+        let target = agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| plan["agent"].as_str().map(String::from))
+            .or_else(|| {
+                self.vault
+                    .latest_ticket_in(&sess)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t["to"].as_str().map(String::from))
+            })
+            .ok_or_else(|| anyhow!("select an agent to execute this plan"))?;
+
+        let raw_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| plan["model"].as_str().map(String::from));
+        let effort = reasoning_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| plan["reasoningEffort"].as_str().map(String::from));
+        let full_model = match (raw_model.as_deref(), effort.as_deref()) {
+            (Some(m), Some(e)) if !m.contains('@') => Some(format!("{m}@{e}")),
+            (Some(m), _) => Some(m.to_string()),
+            (None, _) => None,
+        };
+
+        let mut patch = json!({
+            "agent": target,
+            "model": raw_model,
+            "reasoningEffort": effort,
+            "status": "executing",
+        });
+        if let Some(p) = params.filter(|v| v.is_object()) {
+            patch["params"] = p.clone();
+        }
+        let updated_plan = self.vault.update_plan(plan_id, &patch)?;
+
+        let exec_mode = match mode {
+            "worktree" | "inplace" | "review" => mode,
+            _ => bail!("invalid execution mode '{mode}' (expected worktree, inplace, or review)"),
+        };
+        let (read_only, approved, approval_state, wt_info) = match exec_mode {
+            "worktree" => {
+                if ws.trim().is_empty() {
+                    bail!("cannot execute in a worktree: this room has no git workspace attached yet");
+                }
+                let wt = crate::worktree::ensure_worktree(&self.vault, Path::new(&ws), &sess)?;
+                let wt_path = wt.as_ref().map(|(p, _)| p.to_string_lossy().to_string());
+                self.vault.set_approval(&sess, "approved_worktree", None, None, wt_path.as_deref(), Some(&ctx.agent))?;
+                (false, true, "approved_worktree", wt)
+            }
+            "inplace" => {
+                if ws.trim().is_empty() {
+                    bail!("cannot execute in-place: this room has no workspace folder attached yet");
+                }
+                if r["allowEdits"].as_bool() != Some(true) {
+                    bail!("in-place execution is disabled for this room (enable 'Allow edits' in Details or use Worktree mode)");
+                }
+                self.vault.set_approval(&sess, "approved_inplace", None, None, Some(&ws), Some(&ctx.agent))?;
+                (false, true, "approved_inplace", None)
+            }
+            _ => (true, false, "plan_only", None),
+        };
+
+        let extra_note = updated_plan["params"]["instructions"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("\nExecution instructions/params: {s}"))
+            .unwrap_or_default();
+        let todos_list: String = updated_plan["todos"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|td| {
+                        format!(
+                            "- [{}] ({}) {}",
+                            if td["status"] == "completed" { "x" } else { " " },
+                            td["id"].as_str().unwrap_or(""),
+                            td["content"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let goals_list: String = updated_plan["goals"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|g| g.as_str())
+                    .map(|g| format!("- {g}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let question = format!(
+            "{mode_hdr} Execute plan \"{title}\" (planId={pid}, file={fp}).\n\n\
+             {body}\n\n\
+             Goals:\n{goals}\n\n\
+             Todos:\n{todos}{extra_note}\n\n\
+             Update todo progress via `mux_update_plan` (`plan_id: \"{pid}\"`) as you complete items, and return verification evidence on completion.",
+            mode_hdr = if approved { "[APPROVED PLAN EXECUTION]" } else { "[PLAN REVIEW ONLY]" },
+            title = updated_plan["title"].as_str().unwrap_or("Plan"),
+            pid = plan_id,
+            fp = updated_plan["filePath"].as_str().unwrap_or(""),
+            body = updated_plan["bodyMd"].as_str().unwrap_or(""),
+            goals = if goals_list.is_empty() { "(none)".into() } else { goals_list },
+            todos = if todos_list.is_empty() { "(none)".into() } else { todos_list },
+        );
+
+        let hop = ctx.hop + 1;
+        if hop > config::MAX_HOPS {
+            bail!("hop limit ({}) reached", config::MAX_HOPS);
+        }
+        let ticket = self.vault.create_ticket(&sess, &room, &ctx.agent, &target, &question, hop, None, read_only)?;
+        if let Some(m) = full_model.as_deref() {
+            let _ = self.vault.set_ticket_model(&ticket, Some(m));
+        }
+        if approved {
+            let _ = self.vault.set_ticket_approved(&ticket, true);
+        }
+        let _ = self.vault.update_plan(plan_id, &json!({"activeTicketId": ticket}));
+        let _ = self.vault.add_member(&room, &target);
+        let msg = self.vault.add_message_with_model(
+            &sess,
+            &room,
+            &ctx.agent,
+            Some(&target),
+            "a2a_request",
+            &question,
+            None,
+            Some(&ticket),
+            full_model.as_deref(),
+        )?;
+        self.emit("message", msg);
+        self.emit("plan", json!({"sessionId": sess, "planId": plan_id, "action": "executing", "ticket": ticket}));
+        self.emit("ticket", json!({"id": ticket, "status": "pending", "from": ctx.agent, "to": target, "room": room}));
+        let (eid, _) = self.vault.effect_enqueue("dispatch", &ticket, &format!("dispatch:{ticket}"))?;
+        rt.spawn(self.clone().drive_dispatch(eid, ticket.clone()));
+
+        if wait_s == 0 {
+            return Ok(json!({
+                "status": "pending",
+                "ticket": ticket,
+                "planId": plan_id,
+                "session": sess,
+                "room": room,
+                "to": target,
+                "approvalState": approval_state,
+                "worktree": wt_info.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
+            }));
+        }
+        let t = self.wait_ticket(&ticket, wait_s).await?;
+        let next_status = if t["status"] == "answered" { "completed" } else if t["status"] == "failed" { "failed" } else { "executing" };
+        let _ = self.vault.update_plan(plan_id, &json!({"status": next_status}));
+        self.emit("plan", json!({"sessionId": sess, "planId": plan_id, "action": next_status}));
+        Ok(json!({
+            "status": t["status"],
+            "ticket": ticket,
+            "planId": plan_id,
+            "answer": t["answer"],
+        }))
+    }
+
+    /// Record answers (or skips) for a plan's open clarification questions, persist `.plan.md`,
+    /// unlock `ready` once all questions are resolved, and optionally wake the plan's author to
+    /// refine `body_md`, `goals`, and `todos` with the resolved choices.
+    pub async fn answer_plan_questions(
+        self: &Arc<Self>,
+        ctx: &CallerCtx,
+        plan_id: &str,
+        answers: Vec<Value>,
+        refine: bool,
+    ) -> Result<Value> {
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|_| anyhow!("internal error: answering plan questions requires the async runtime"))?;
+        let updated = self
+            .vault
+            .update_plan(plan_id, &json!({ "questionAnswers": answers }))?;
+        let sess = updated["sessionId"].as_str().unwrap_or("").to_string();
+        let room = updated["roomId"].as_str().unwrap_or("").to_string();
+        let pending_q = updated["questions"]
+            .as_array()
+            .map(|qs| qs.iter().filter(|q| q["status"] == "pending").count())
+            .unwrap_or(0);
+        self.emit(
+            "plan",
+            json!({
+                "sessionId": sess,
+                "planId": plan_id,
+                "action": "clarified",
+                "needsClarification": pending_q > 0,
+            }),
+        );
+
+        let mut refinement_ticket: Option<String> = None;
+        if refine && pending_q == 0 && !sess.is_empty() && !room.is_empty() {
+            let target = updated["agent"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| updated["createdBy"].as_str().filter(|s| !s.is_empty() && *s != "user"))
+                .map(String::from);
+            if let Some(target) = target {
+                let wakeable = crate::providers::get(&target)
+                    .is_some_and(|p| matches!(p.caps().wake, "cli" | "api"));
+                if wakeable {
+                    let summary: String = updated["questions"]
+                        .as_array()
+                        .map(|qs| {
+                            qs.iter()
+                                .map(|q| {
+                                    let id = q["id"].as_str().unwrap_or("");
+                                    let p = q["prompt"].as_str().unwrap_or("");
+                                    let a = q["answer"].as_str().unwrap_or("(skipped)");
+                                    format!("- [{id}] {p} => {a}")
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    let prompt = format!(
+                        "[PLAN REFINEMENT] All open questions for plan \"{}\" (plan_id: \"{plan_id}\") are resolved:\n{summary}\n\n\
+                         Update the plan via `mux_update_plan(plan_id: \"{plan_id}\", body_md: ..., goals: ..., todos: ..., status: \"ready\")` \
+                         removing any ambiguity placeholders so it is 100% concrete and ready for implementation.",
+                        updated["title"].as_str().unwrap_or("Plan"),
+                    );
+                    let hop = ctx.hop + 1;
+                    if hop <= config::MAX_HOPS {
+                        if let Ok(ticket) = self.vault.create_ticket(&sess, &room, &ctx.agent, &target, &prompt, hop, None, true) {
+                            let _ = self.vault.set_ticket_plan_mode(&ticket, true);
+                            let _ = self.vault.update_plan(plan_id, &json!({"activeTicketId": ticket}));
+                            if let Some(m) = updated["model"].as_str() {
+                                let _ = self.vault.set_ticket_model(&ticket, Some(m));
+                            }
+                            if let Ok(msg) = self.vault.add_message_with_model(&sess, &room, &ctx.agent, Some(&target), "a2a_request", &prompt, None, Some(&ticket), updated["model"].as_str()) {
+                                self.emit("message", msg);
+                            }
+                            self.emit("ticket", json!({"id": ticket, "status": "pending", "from": ctx.agent, "to": target, "room": room}));
+                            if let Ok((eid, _)) = self.vault.effect_enqueue("dispatch", &ticket, &format!("dispatch:{ticket}")) {
+                                rt.spawn(self.clone().drive_dispatch(eid, ticket.clone()));
+                            }
+                            refinement_ticket = Some(ticket);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "plan": updated,
+            "pendingQuestions": pending_q,
+            "refinementTicket": refinement_ticket,
+        }))
     }
 }

@@ -1,7 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
+import type { Message } from "../lib/api";
+import OpenUIBlock, { type SubmitUiActionFn } from "./OpenUIBlock";
 
 /**
  * Renders agent messages as Markdown (GitHub flavour: tables, task lists, strikethrough).
@@ -67,7 +69,7 @@ function SafeLink({ href, children }: { href?: string; children?: ReactNode }) {
   );
 }
 
-const components: Components = {
+const baseComponents: Components = {
   p: ({ children }) => (
     <p className="my-1.5 first:mt-0 last:mb-0">{children}</p>
   ),
@@ -132,26 +134,54 @@ const components: Components = {
   ),
   // Fenced blocks arrive as <pre><code class="language-x">; inline code has no <pre> parent.
   pre: ({ children }) => <>{children}</>,
-  code: ({ className, children }) => {
-    const text = String(children ?? "");
-    const lang = /language-([\w+-]+)/.exec(className ?? "")?.[1] ?? null;
-    const block = lang !== null || text.includes("\n");
-    if (block) return <CodeBlock lang={lang} code={text.replace(/\n$/, "")} />;
-    return (
-      <code className="rounded bg-white/10 px-1 py-px font-mono text-[11.5px] text-zinc-100">
-        {children}
-      </code>
-    );
-  },
 };
 
 export default function Markdown({
   text,
   className,
+  message,
+  sessionId,
+  onSubmitUiAction,
+  onUiStateChanged,
 }: {
   text: string;
   className?: string;
+  message?: Message;
+  sessionId?: string | null;
+  onSubmitUiAction?: SubmitUiActionFn;
+  onUiStateChanged?: () => void;
 }) {
+  const components = useMemo<Components>(() => {
+    let openuiIdx = 0;
+    return {
+      ...baseComponents,
+      code: ({ className: codeCls, children }) => {
+        const raw = String(children ?? "");
+        const lang = /language-([\w+-]+)/.exec(codeCls ?? "")?.[1] ?? null;
+        if (lang === "openui-lang" || lang === "openui") {
+          const idx = openuiIdx++;
+          return (
+            <OpenUIBlock
+              code={raw.replace(/\n$/, "")}
+              message={message}
+              blockIndex={idx}
+              sessionId={sessionId}
+              onSubmitUiAction={onSubmitUiAction}
+              onUiStateChanged={onUiStateChanged}
+            />
+          );
+        }
+        const block = lang !== null || raw.includes("\n");
+        if (block) return <CodeBlock lang={lang} code={raw.replace(/\n$/, "")} />;
+        return (
+          <code className="rounded bg-white/10 px-1 py-px font-mono text-[11.5px] text-zinc-100">
+            {children}
+          </code>
+        );
+      },
+    };
+  }, [message, sessionId, onSubmitUiAction, onUiStateChanged]);
+
   return (
     <div className={`select-text break-words ${className ?? ""}`}>
       <ReactMarkdown

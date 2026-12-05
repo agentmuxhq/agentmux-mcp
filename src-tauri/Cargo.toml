@@ -11,6 +11,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+wdio-e2e = []
+
 [dependencies]
 agentmux-core = { version = "0.1.0", path = "../crates/agentmux-core" }
 anyhow = "1.0.104"
@@ -20,5 +23,7 @@ serde_json = "1.0.154"
 tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
+tauri-plugin-wdio = "1"
+tauri-plugin-wdio-webdriver = "1"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"

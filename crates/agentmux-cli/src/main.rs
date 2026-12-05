@@ -113,7 +113,7 @@ enum Cmd {
         action: String,
         target: Option<String>,
     },
-    /// Routing stats: how often AgentMux had to ask, and whether a decision model (Jeff) would help.
+    /// Routing stats & local router diagnostics: stats | status | export-labels
     Router {
         #[arg(default_value = "stats")]
         action: String,
@@ -205,11 +205,21 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Router { action } => {
-            if action != "stats" {
-                bail!("usage: agentmux router stats");
-            }
             let v = agentmux_core::Vault::open()?;
-            println!("{}", serde_json::to_string_pretty(&agentmux_core::router::stats(&v)?)?);
+            match action.as_str() {
+                "stats" => {
+                    println!("{}", serde_json::to_string_pretty(&agentmux_core::router::stats(&v)?)?);
+                }
+                "status" => {
+                    println!("{}", serde_json::to_string_pretty(&agentmux_core::local_router::status(&v))?);
+                }
+                "export-labels" => {
+                    for row in agentmux_core::Vault::export_resolved_route_labels(&v)? {
+                        println!("{}", serde_json::to_string(&row)?);
+                    }
+                }
+                _ => bail!("usage: agentmux router stats | status | export-labels"),
+            }
             Ok(())
         }
         Cmd::Disconnect { agent } => each(&agent, |id| {

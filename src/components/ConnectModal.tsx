@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Radio } from "lucide-react";
+import { Check, Copy, KeyRound, Radio, RefreshCw, XCircle } from "lucide-react";
 import {
   agentMeta,
   ago,
@@ -11,10 +11,11 @@ import {
   type Detect,
   type GrokWebhook,
   type Overview,
+  type ProviderHealth,
 } from "../lib/api";
 import TunnelPanel from "./TunnelPanel";
 import { Avatar, Badge, Dot, Modal, btn, btnPrimary } from "./ui";
-import { ask } from "./Dialogs";
+import { ask, promptText } from "./Dialogs";
 
 interface Props {
   ov: Overview;
@@ -22,6 +23,8 @@ interface Props {
   /** connect: the full provider picker · edit: one provider or bot, nothing else · add: name a new Grok bot */
   scope?: "connect" | "edit" | "add";
   replies: Record<string, { status: string; text: string }>;
+  health?: Record<string, ProviderHealth>;
+  onRefreshHealth?: (force?: boolean) => void;
   onClose: () => void;
   onChanged: () => void;
 }
@@ -37,6 +40,8 @@ export default function ConnectModal({
   initial = "cursor",
   scope = "connect",
   replies,
+  health: parentHealth,
+  onRefreshHealth,
   onClose,
   onChanged,
 }: Props) {
@@ -48,6 +53,10 @@ export default function ConnectModal({
   const [newName, setNewName] = useState("");
   const [renameTo, setRenameTo] = useState("");
   const [detect, setDetect] = useState<Record<string, Detect>>({});
+  const [localHealth, setLocalHealth] = useState<Record<string, ProviderHealth>>(
+    parentHealth ?? {},
+  );
+  const [pinging, setPinging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [ticket, setTicket] = useState<string | null>(null);
@@ -56,13 +65,34 @@ export default function ConnectModal({
   const [whUrl, setWhUrl] = useState("");
   const [whKey, setWhKey] = useState("");
 
+  useEffect(() => {
+    if (parentHealth) setLocalHealth((prev) => ({ ...parentHealth, ...prev }));
+  }, [parentHealth]);
+
   const load = () =>
     api
       .detect()
       .then((d) => setDetect(Object.fromEntries(d.map((x) => [x.agent, x]))))
       .catch(() => {});
+  const loadHealth = (agent?: string, refresh = false) => {
+    setPinging(true);
+    return api
+      .providerHealth(agent, refresh)
+      .then((hs) =>
+        setLocalHealth((prev) => ({
+          ...prev,
+          ...Object.fromEntries(hs.map((x) => [x.agent, x])),
+        })),
+      )
+      .catch(() => {})
+      .finally(() => {
+        setPinging(false);
+        if (refresh) onRefreshHealth?.(false);
+      });
+  };
   useEffect(() => {
     load();
+    loadHealth(scope === "edit" ? target : undefined, false);
   }, []);
   useEffect(() => {
     setMsg(null);
@@ -88,10 +118,12 @@ export default function ConnectModal({
 
   const p = ov.providers.find((x) => x.id === target);
   const d = detect[sel];
+  const h = localHealth[target];
+  const liveState = providerState(target, !!p?.connectedAt, d, h);
   const cat = providerOf(sel);
   const catalog = ov.catalog?.length ? ov.catalog : getCatalog();
-  // Remote providers (Grok) are added in their own app's settings, not by AgentMux.
-  const manual = !!cat?.remoteAccess;
+  // Remote providers (Grok) and direct API providers are not registered via local CLI MCP config.
+  const manual = !!cat?.remoteAccess || cat?.wake === "api";
   const handshake = !!p?.connectedAt;
   // The ping's answer: from this window's events, or by polling the vault when another AgentMux
   // process (the background service) is the one handling it.
@@ -182,10 +214,12 @@ export default function ConnectModal({
     }
   };
 
-  const tileState = (id: string, seen: boolean) =>
-    detect[id] || providerOf(id)?.remoteAccess
-      ? providerState(id, seen, detect[id])
-      : { label: "checking…", on: false };
+  const tileState = (id: string, seen: boolean) => {
+    const th = localHealth[id];
+    return detect[id] || providerOf(id)?.remoteAccess || th
+      ? providerState(id, seen, detect[id], th)
+      : { label: "checking…", on: false, pulse: true, tone: "amber" as const };
+  };
   const registered = manual || !!d?.configured;
 
   return (
@@ -257,7 +291,7 @@ export default function ConnectModal({
                     <Avatar id={id} size={32} />
                     <span className="font-medium">{name}</span>
                     <span className="flex items-center gap-1 text-[10px] text-zinc-500">
-                      <Dot on={st.on} pulse={st.pulse} />
+                      <Dot on={st.on} pulse={st.pulse} tone={st.tone} />
                       {st.label}
                     </span>
                   </button>
@@ -269,23 +303,64 @@ export default function ConnectModal({
           <div className="space-y-4 text-sm">
             <div className="rounded-lg border border-white/10 p-3 text-xs">
               <div className="mb-2 flex flex-wrap items-center gap-2">
+                <Dot
+                  on={liveState.on}
+                  pulse={liveState.pulse}
+                  tone={liveState.tone}
+                />
                 <span className="font-display text-sm font-semibold">
                   {meta.name}
                 </span>
+                <Badge tone={liveState.tone}>{liveState.label}</Badge>
                 <Badge tone={d?.installed ? "green" : "red"}>
                   {d?.installed ? "detected" : "not found"}
                 </Badge>
-                <Badge tone={d?.configured ? "green" : "zinc"}>
-                  {d?.configured ? "registered" : "not registered"}
-                </Badge>
+                {!manual && (
+                  <Badge tone={d?.configured ? "green" : "zinc"}>
+                    {d?.configured ? "registered" : "not registered"}
+                  </Badge>
+                )}
                 <Badge>
                   {p?.wakeKind === "cli"
                     ? "wake: headless CLI"
-                    : p?.wakeKind === "webhook"
-                      ? "wake: webhook"
-                      : "wake: inbox only"}
+                    : p?.wakeKind === "api"
+                      ? "wake: direct API"
+                      : p?.wakeKind === "webhook"
+                        ? "wake: webhook"
+                        : "wake: inbox only"}
                 </Badge>
+                <button
+                  type="button"
+                  disabled={pinging}
+                  onClick={() => loadHealth(target, true)}
+                  title="Ping this provider now"
+                  className="ml-auto inline-flex items-center gap-1 rounded border border-white/10 px-2 py-0.5 text-[10.5px] text-zinc-400 hover:bg-white/10 hover:text-zinc-200 disabled:opacity-40"
+                >
+                  <RefreshCw
+                    size={11}
+                    className={pinging ? "animate-spin" : ""}
+                  />
+                  {pinging ? "Pinging…" : "Ping"}
+                </button>
               </div>
+              {h?.detail && (
+                <div
+                  className={`mb-1.5 rounded px-2 py-1.5 text-[11px] leading-snug ${
+                    liveState.tone === "red"
+                      ? "bg-red-500/10 text-red-200"
+                      : liveState.tone === "amber"
+                        ? "bg-amber-500/10 text-amber-200"
+                        : "bg-white/5 text-zinc-300"
+                  }`}
+                >
+                  {h.detail}
+                  {h.latencyMs > 0 && (
+                    <span className="ml-2 font-mono text-[10px] text-zinc-500">
+                      ({h.latencyMs}ms)
+                    </span>
+                  )}
+                </div>
+              )}
               <div className="text-zinc-500">{cat?.hint}</div>
               {d && (
                 <div className="mt-1 break-all font-mono text-[11px] text-zinc-500">
@@ -356,43 +431,133 @@ export default function ConnectModal({
             )}
 
             <div className="flex flex-wrap gap-2">
-              <button
-                className={btnPrimary}
-                disabled={busy || manual}
-                title={
-                  manual
-                    ? `${cat?.name} is configured by hand — see the steps below`
-                    : undefined
-                }
-                onClick={() => run(() => api.connect(target), "Connect")}
-              >
-                {d?.configured ? "Re-register" : "Connect"}
-              </button>
+              {cat?.wake === "api" && (
+                <button
+                  className={h?.reachable ? btn : btnPrimary}
+                  disabled={busy}
+                  onClick={async () => {
+                    const key = await promptText({
+                      title: `Set API Key / Token for ${meta.name}`,
+                      message:
+                        "Stored strictly in macOS Keychain (never written to SQLite).",
+                      placeholder: "sk-…",
+                      confirm: "Save to Keychain",
+                    });
+                    if (!key?.trim()) return;
+                    await run(async () => {
+                      await api.saveProfileApiKey(target, key.trim(), null);
+                      await loadHealth(target, true);
+                      return `Saved API key in Keychain for @${target}.`;
+                    }, "Save API Key");
+                  }}
+                >
+                  <KeyRound size={13} /> Set API Key
+                </button>
+              )}
+              {h?.status === "auth_error" && !isGrok(target) && cat?.wake !== "api" && (
+                <button
+                  className={btnPrimary}
+                  disabled={busy}
+                  onClick={() => {
+                    if (p?.connectionMethod === "oauth") {
+                      run(
+                        async () => {
+                          await api.startProfileOAuth(target, true);
+                          await loadHealth(target, true);
+                          return "OAuth sign-in completed.";
+                        },
+                        "OAuth sign-in",
+                      );
+                    } else if (p?.connectionMethod === "isolated_cli") {
+                      run(
+                        () => api.openIsolatedLogin(target),
+                        "Re-authenticate",
+                      );
+                    } else {
+                      run(() => api.openLogin(target), "Re-authenticate");
+                    }
+                  }}
+                >
+                  <KeyRound size={13} /> Re-authenticate
+                </button>
+              )}
+              {h?.status === "waiting" && h.waitingTicket && (
+                <button
+                  className={btnPrimary}
+                  disabled={busy}
+                  onClick={() =>
+                    run(
+                      async () => {
+                        await api.cancelTicket(h.waitingTicket!);
+                        await loadHealth(target, true);
+                        return `Cancelled waiting ticket ${h.waitingTicket}.`;
+                      },
+                      "Cancel ticket",
+                    )
+                  }
+                >
+                  <XCircle size={13} /> Cancel waiting ({h.waitingTicket})
+                </button>
+              )}
+              {!manual && (
+                <button
+                  className={
+                    !d?.configured && h?.status !== "auth_error"
+                      ? btnPrimary
+                      : btn
+                  }
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      const out = await api.connect(target);
+                      await loadHealth(target, true);
+                      return out;
+                    }, d?.configured ? "Re-register" : "Connect")
+                  }
+                >
+                  {d?.configured ? "Re-register" : "Register MCP"}
+                </button>
+              )}
               {!manual && d?.configured && (
                 <button
                   className={btn}
                   disabled={busy}
                   onClick={() =>
-                    run(() => api.disconnect(target), "Disconnect")
+                    run(async () => {
+                      const out = await api.disconnect(target);
+                      await loadHealth(target, true);
+                      return out;
+                    }, "Disconnect")
                   }
                 >
                   Disconnect
                 </button>
               )}
               <button
-                className={btn}
-                disabled={busy || !handshake || !registered}
+                className={
+                  h?.reachable &&
+                  h?.status !== "auth_error" &&
+                  h?.status !== "waiting" &&
+                  (manual || d?.configured)
+                    ? btnPrimary
+                    : btn
+                }
+                disabled={busy || (!manual && !registered) || h?.reachable === false}
                 title={
-                  handshake
-                    ? "Wake this agent and wait for its reply"
-                    : "Needs a completed handshake first"
+                  h?.reachable === false
+                    ? h.detail
+                    : handshake
+                      ? "Wake this agent and wait for a PONG reply"
+                      : "Send test ping ticket"
                 }
                 onClick={async () => {
                   setMsg(null);
                   try {
                     setTicket(await api.ping(target));
+                    loadHealth(target, false);
                   } catch (e) {
                     setMsg({ ok: false, text: `${e}` });
+                    loadHealth(target, true);
                   }
                 }}
               >
@@ -499,9 +664,10 @@ export default function ConnectModal({
               <div className="space-y-3 rounded-lg border border-white/10 p-3 text-xs text-zinc-400">
                 <div className="font-semibold text-zinc-200">Grok bots</div>
                 <div className="text-zinc-500">
-                  Each Grok bot is its own contact with its own token, webhook
-                  and inbox, so answers never mix. Add one per bot you want to
-                  reach.
+                  Each Grok bot is its own profile with its own token, webhook
+                  and inbox, so answers never mix. Manage multi-profile and
+                  OAuth / Isolated CLI connections for any provider in{" "}
+                  <b>Settings → Agents &amp; Models</b>.
                 </div>
                 {mode === "connect" ? (
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -686,15 +852,33 @@ export default function ConnectModal({
 
             <div className="flex items-center gap-2 rounded-lg border border-white/10 p-3 text-xs">
               <Dot
-                on={registered && handshake}
-                pulse={registered && !handshake}
+                on={liveState.on}
+                pulse={liveState.pulse}
+                tone={liveState.tone}
               />
-              {d && !registered ? (
+              {h?.status === "auth_error" ? (
+                <span className="text-red-300">
+                  Auth error · {h.detail}
+                  {handshake ? ` (last seen ${ago(p?.lastSeen)})` : ""}
+                </span>
+              ) : h?.status === "offline" ? (
+                <span className="text-red-300">Offline · {h.detail}</span>
+              ) : h?.status === "waiting" ? (
+                <span className="text-amber-300">
+                  Waiting on {h.waitingTicket}
+                  {h.waitingSecs != null ? ` (${h.waitingSecs}s)` : ""}
+                </span>
+              ) : h?.status === "inbox_only" ? (
+                <span className="text-amber-300">
+                  Inbox only · {h.detail}
+                  {handshake ? ` · last seen ${ago(p?.lastSeen)}` : ""}
+                </span>
+              ) : d && !registered ? (
                 <span className="text-zinc-400">
                   {d.installed ? (
                     <>
                       AgentMux isn&apos;t registered in {meta.name}. Click{" "}
-                      <b>Connect</b> to add it.
+                      <b>Register MCP</b> to add it.
                     </>
                   ) : (
                     <>{meta.name} wasn&apos;t found on this Mac.</>
@@ -702,8 +886,11 @@ export default function ConnectModal({
                 </span>
               ) : handshake ? (
                 <span className="text-emerald-300">
-                  Handshake received · last seen {ago(p?.lastSeen)} · {p?.calls}{" "}
-                  calls
+                  Online · last seen {ago(p?.lastSeen)} · {p?.calls} calls
+                </span>
+              ) : h?.status === "online" ? (
+                <span className="text-emerald-300">
+                  Online · {h.detail}
                 </span>
               ) : (
                 <span className="text-zinc-400">

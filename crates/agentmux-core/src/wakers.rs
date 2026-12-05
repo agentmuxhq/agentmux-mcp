@@ -65,8 +65,11 @@ pub fn find_bin(name: &str) -> Option<PathBuf> {
 }
 
 const ENV_ALLOW: &[&str] = &[
-    "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TERM", "CURSOR_API_KEY", "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TERM", "AGENTMUX_HOME",
+    "CURSOR_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_HOME", "HERMES_HOME",
+    "HERMES_INFERENCE_MODEL", "DEEPSEEK_API_KEY", "MINIMAX_API_KEY", "OPENROUTER_API_KEY",
+    "ZAI_API_KEY", "GLM_BASE_URL", "KIMI_API_KEY", "MOONSHOT_API_KEY",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
     // Not GEMINI_API_KEY / GOOGLE_*: Gemini CLI keeps its own login, and a stale key exported in a
     // shell profile would override it (and an app started from that shell would pass it on).
 ];
@@ -87,6 +90,20 @@ pub async fn run_wake(
     extra_env: &[(String, String)],
     count: Option<(&crate::vault::Vault, &str)>,
 ) -> Result<String> {
+    run_wake_with_model(agent, prompt, workspace, allow_edits, restricted, None, extra_env, count).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_wake_with_model(
+    agent: &str,
+    prompt: &str,
+    workspace: &str,
+    allow_edits: bool,
+    restricted: bool,
+    model: Option<&str>,
+    extra_env: &[(String, String)],
+    count: Option<(&crate::vault::Vault, &str)>,
+) -> Result<String> {
     let ticket = extra_env.iter().find(|(k, _)| k == "AGENTMUX_TICKET").map(|(_, v)| v.as_str()).unwrap_or("");
     let session = extra_env.iter().find(|(k, _)| k == "AGENTMUX_WAKE_SESSION").map(|(_, v)| v.as_str()).unwrap_or("");
     let provider = crate::providers::get(agent).ok_or_else(|| anyhow!("unknown agent @{agent}"))?;
@@ -95,7 +112,7 @@ pub async fn run_wake(
         bail!("@{agent} can't be started for this: the run must be read-only, and @{agent}'s adapter has no read_only_args to enforce that. Add read_only_args to its manifest.");
     }
     let spec = provider
-        .wake(&crate::providers::WakeRequest { prompt, workspace, allow_edits, ticket, session })
+        .wake(&crate::providers::WakeRequest { prompt, workspace, allow_edits, ticket, session, model })
         .ok_or_else(|| anyhow!("no CLI found to wake @{agent}"))?;
     run_spec(agent, spec, workspace, extra_env, count).await
 }
@@ -103,17 +120,9 @@ pub async fn run_wake(
 /// Start a prepared command (a fresh wake, or a resumed session: `resume.rs`) the same safe way:
 /// a cleared environment plus the allow-list, the wake timeout, counted only once it started, and
 /// a sign-in hint when it fails because the CLI is signed out.
-pub async fn run_spec(
-    agent: &str,
-    spec: crate::providers::WakeSpec,
-    workspace: &str,
-    extra_env: &[(String, String)],
-    count: Option<(&crate::vault::Vault, &str)>,
-) -> Result<String> {
-    let bin = spec.bin;
-    let mut cmd = Command::new(&bin);
-    cmd.args(&spec.args)
-        .current_dir(if std::path::Path::new(workspace).is_dir() { workspace } else { "." })
+pub(crate) fn base_command(bin: &std::path::Path, workspace: &str, extra_env: &[(String, String)]) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(if std::path::Path::new(workspace).is_dir() { workspace } else { "." })
         .env_clear()
         .env("PATH", spawn_path())
         .stdin(Stdio::null())
@@ -128,6 +137,19 @@ pub async fn run_spec(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    cmd
+}
+
+pub async fn run_spec(
+    agent: &str,
+    spec: crate::providers::WakeSpec,
+    workspace: &str,
+    extra_env: &[(String, String)],
+    count: Option<(&crate::vault::Vault, &str)>,
+) -> Result<String> {
+    let bin = spec.bin;
+    let mut cmd = base_command(&bin, workspace, extra_env);
+    cmd.args(&spec.args);
     let child = cmd.spawn().map_err(|e| anyhow!("failed to start {}: {e}", bin.display()))?;
     if let Some((vault, name)) = count {
         vault.bump(name);
@@ -154,6 +176,7 @@ fn login_steps(cli: &str) -> Option<(Vec<&'static str>, &'static str)> {
         "codex" => (vec!["login"], "finish signing in in your browser"),
         "gemini" => (vec![], "pick a sign-in method when it asks, and finish in your browser"),
         "cursor-agent" | "agent" => (vec!["login"], "finish signing in in your browser"),
+        "hermes" => (vec!["portal"], "sign in to Nous Portal in your browser"),
         "opencode" => (vec!["auth", "login"], "pick your model provider and sign in"),
         _ => return None,
     })
@@ -166,9 +189,58 @@ fn cli_name(bin: &str) -> String {
 /// Does this wake output mean the agent's CLI is signed out?
 pub fn is_signed_out(output: &str) -> bool {
     let o = output.to_lowercase();
-    ["failed to authenticate", "oauth", "not logged in", "please log in", "please login", "/login", "invalid api key", "unauthenticated", "authentication required", "login required", "401"]
-        .iter()
-        .any(|k| o.contains(k))
+    [
+        "failed to authenticate",
+        "oauth",
+        "not logged in",
+        "please log in",
+        "please login",
+        "/login",
+        "agent login",
+        "cursor-agent login",
+        "cursor_api_key",
+        "invalid api key",
+        "unauthenticated",
+        "authentication required",
+        "login required",
+        "401",
+    ]
+    .iter()
+    .any(|k| o.contains(k))
+}
+
+/// Pre-flight auth check for CLIs that expose a fast `status` command (currently `cursor-agent`).
+/// Returns `Ok(())` if authenticated (or if `CURSOR_API_KEY` is set); returns an error with login
+/// instructions if the CLI reports `"Not logged in"`.
+pub async fn preflight_auth(agent: &str) -> Result<()> {
+    preflight_auth_with_env(agent, &[]).await
+}
+
+pub async fn preflight_auth_with_env(agent: &str, extra_env: &[(String, String)]) -> Result<()> {
+    if crate::providers::family_of(agent) != "cursor" {
+        return Ok(());
+    }
+    if std::env::var("CURSOR_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+        || extra_env
+            .iter()
+            .any(|(k, v)| matches!(k.as_str(), "CURSOR_API_KEY" | "CURSOR_AUTH_TOKEN") && !v.trim().is_empty())
+    {
+        return Ok(());
+    }
+    let Some(bin) = crate::providers::cursor::binary() else {
+        return Ok(());
+    };
+    let mut cmd = base_command(&bin, "/", extra_env);
+    cmd.arg("status");
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+        return Ok(());
+    };
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if is_signed_out(&combined) {
+        let hint = login_hint(agent, &bin.display().to_string(), &combined).unwrap_or_default();
+        bail!("@cursor CLI is not authenticated: {}{}", combined.trim(), if hint.is_empty() { String::new() } else { format!("\n\n{hint}") });
+    }
+    Ok(())
 }
 
 /// A wake that failed because the agent's CLI is signed out: say how to sign back in, since only
@@ -179,6 +251,10 @@ pub fn login_hint(agent: &str, bin: &str, output: &str) -> Option<String> {
     }
     let cli = cli_name(bin);
     let how = match login_steps(&cli) {
+        Some((args, next)) if matches!(cli.as_str(), "cursor-agent" | "agent") => format!(
+            "open Terminal, run `{}`, then {next} (or set CURSOR_API_KEY)",
+            std::iter::once(cli.as_str()).chain(args).collect::<Vec<_>>().join(" ")
+        ),
         Some((args, next)) => format!("open Terminal, run `{}`, then {next}", std::iter::once(cli.as_str()).chain(args).collect::<Vec<_>>().join(" ")),
         None => format!("sign in to `{cli}` again in Terminal"),
     };
@@ -189,7 +265,7 @@ pub fn login_hint(agent: &str, bin: &str, output: &str) -> Option<String> {
 /// what the user does next in the Terminal window it opens).
 pub fn login_command(agent: &str) -> Option<(std::path::PathBuf, Vec<String>, String)> {
     let p = crate::providers::get(agent)?;
-    let spec = p.wake(&crate::providers::WakeRequest { prompt: "", workspace: "/", allow_edits: false, ticket: "", session: "" })?;
+    let spec = p.wake(&crate::providers::WakeRequest { prompt: "", workspace: "/", allow_edits: false, ticket: "", session: "", model: None })?;
     let (args, next) = login_steps(&cli_name(&spec.bin.to_string_lossy()))?;
     Some((spec.bin, args.into_iter().map(String::from).collect(), next.to_string()))
 }

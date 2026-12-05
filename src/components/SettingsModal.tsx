@@ -1,159 +1,43 @@
 import { useEffect, useState } from "react";
-import { api, type Overview, type VaultFile } from "../lib/api";
-import { Badge, Modal, btn, btnPrimary } from "./ui";
+import {
+  Activity,
+  Bot,
+  Brain,
+  FolderGit2,
+  GitBranch,
+  Globe,
+  RefreshCw,
+  Server,
+  Workflow,
+} from "lucide-react";
+import { api, type Overview, type SystemStatus } from "../lib/api";
+import { Badge, Modal, btn } from "./ui";
 import SyncPanel from "./SyncPanel";
-import EnginesPanel from "./EnginesPanel";
 import TunnelPanel from "./TunnelPanel";
 import { UpdateSettings } from "./UpdateControls";
+import AgentsModelsPanel from "./settings/AgentsModelsPanel";
+import HarnessPanel from "./settings/HarnessPanel";
+import MemoryPanel from "./settings/MemoryPanel";
+import WorktreesSafetyPanel from "./settings/WorktreesSafetyPanel";
+import AuditPanel from "./settings/AuditPanel";
 
 export type Section =
-  "daemon" | "access" | "engines" | "sync" | "vault" | "inspector";
+  | "daemon"
+  | "agents"
+  | "harness"
+  | "memory"
+  | "worktrees"
+  | "engines"
+  | "access"
+  | "sync"
+  | "vault"
+  | "inspector";
 
 function Row({ k, v }: { k: string; v: string }) {
   return (
     <div className="flex gap-4 border-b border-white/5 py-2 text-xs">
       <div className="w-32 shrink-0 text-zinc-500">{k}</div>
       <div className="min-w-0 break-all font-mono text-zinc-200">{v}</div>
-    </div>
-  );
-}
-
-function Vault() {
-  const [files, setFiles] = useState<VaultFile[]>([]);
-  const [sel, setSel] = useState<string>("");
-  const [text, setText] = useState("");
-  const [saved, setSaved] = useState("");
-  const load = () =>
-    api.vaultFiles().then((f) => {
-      setFiles(f);
-      if (!sel && f[0]) {
-        setSel(f[0].filename);
-        setText(f[0].content);
-      }
-    });
-  useEffect(() => {
-    load().catch(() => {});
-  }, []);
-  if (!files.length)
-    return (
-      <div className="text-xs text-zinc-500">
-        No thread files yet. They appear in ~/.agentmux/threads once agents
-        talk.
-      </div>
-    );
-  return (
-    <div className="flex gap-4">
-      <div className="w-52 shrink-0 space-y-1">
-        {files.map((f) => (
-          <button
-            key={f.filename}
-            onClick={() => {
-              setSel(f.filename);
-              setText(f.content);
-              setSaved("");
-            }}
-            className={`block w-full truncate rounded px-2 py-1.5 text-left font-mono text-[11px] ${sel === f.filename ? "bg-white/10" : "hover:bg-white/5"}`}
-          >
-            {f.filename}
-          </button>
-        ))}
-      </div>
-      <div className="min-w-0 flex-1">
-        <textarea
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          spellCheck={false}
-          className="h-80 w-full resize-none select-text rounded-md border border-white/10 bg-black/40 p-3 font-mono text-[11px] text-zinc-200 outline-none focus:border-white/30"
-        />
-        <div className="mt-2 flex items-center gap-3">
-          <button
-            className={btnPrimary}
-            onClick={async () => {
-              await api.saveVaultFile(sel, text);
-              setSaved("Saved atomically (0600)");
-              load();
-            }}
-          >
-            Save
-          </button>
-          <span className="text-xs text-zinc-500">{saved}</span>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function Inspector() {
-  const [tools, setTools] = useState<any[]>([]);
-  const [tool, setTool] = useState("mux_contacts");
-  const [args, setArgs] = useState("{}");
-  const [out, setOut] = useState("");
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    api
-      .mcp({ jsonrpc: "2.0", id: 1, method: "tools/list" })
-      .then((r) => setTools(r?.result?.tools ?? []))
-      .catch(() => {});
-  }, []);
-  const schema = tools.find((t) => t.name === tool)?.inputSchema;
-  return (
-    <div className="space-y-3 text-xs">
-      <div className="text-zinc-500">
-        Calls the in-process MCP server as the human user — the same code path
-        the agents hit.
-      </div>
-      <select
-        value={tool}
-        onChange={(e) => {
-          setTool(e.target.value);
-          setArgs("{}");
-        }}
-        className="w-full rounded-md border border-white/10 bg-black/40 p-2 font-mono"
-      >
-        {tools.map((t) => (
-          <option key={t.name} value={t.name}>
-            {t.name}
-          </option>
-        ))}
-      </select>
-      {schema && (
-        <pre className="select-text overflow-x-auto rounded bg-black/40 p-2 font-mono text-[10px] text-zinc-500">
-          {JSON.stringify(schema.properties)}
-        </pre>
-      )}
-      <textarea
-        value={args}
-        onChange={(e) => setArgs(e.target.value)}
-        spellCheck={false}
-        className="h-20 w-full select-text rounded-md border border-white/10 bg-black/40 p-2 font-mono outline-none focus:border-white/30"
-      />
-      <button
-        className={btnPrimary}
-        disabled={busy}
-        onClick={async () => {
-          setBusy(true);
-          try {
-            const r = await api.mcp({
-              jsonrpc: "2.0",
-              id: 2,
-              method: "tools/call",
-              params: { name: tool, arguments: JSON.parse(args || "{}") },
-            });
-            setOut(r?.result?.content?.[0]?.text ?? JSON.stringify(r, null, 2));
-          } catch (e) {
-            setOut(`error: ${e}`);
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        {busy ? "Running…" : "Run tool"}
-      </button>
-      {out && (
-        <pre className="max-h-64 select-text overflow-auto whitespace-pre-wrap rounded bg-black/40 p-3 font-mono text-[11px] text-zinc-200">
-          {out}
-        </pre>
-      )}
     </div>
   );
 }
@@ -167,79 +51,229 @@ export default function SettingsModal({
   onClose: () => void;
   initial?: Section;
 }) {
-  const [sec, setSec] = useState<Section>(initial);
-  useEffect(() => setSec(initial), [initial]);
-  const tabs: [Section, string][] = [
-    ["daemon", "Daemon"],
-    ["access", "Public access"],
-    ["engines", "Engines"],
-    ["sync", "Sync"],
-    ["vault", "Vault"],
-    ["inspector", "MCP Inspector"],
+  const mapSec = (s: Section): Section =>
+    s === "inspector" ? "vault" : s === "engines" ? "memory" : s;
+
+  const [sec, setSec] = useState<Section>(mapSec(initial));
+  const [auditSub, setAuditSub] = useState<"audit" | "vault" | "inspector">(
+    initial === "inspector" ? "inspector" : "audit",
+  );
+  const [settings, setSettings] = useState<Record<string, string | null>>({});
+  const [sys, setSys] = useState<SystemStatus | null>(null);
+  const [mediaCap, setMediaCap] = useState("50");
+  const [mediaMsg, setMediaMsg] = useState<string | null>(null);
+
+  const loadSettingsAndSys = () => {
+    api
+      .allSettings()
+      .then((s) => {
+        setSettings(s);
+        setMediaCap(s["media.max_mb"] ?? "50");
+      })
+      .catch(() => {});
+    api
+      .systemStatus()
+      .then(setSys)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    setSec(mapSec(initial));
+    if (initial === "inspector") setAuditSub("inspector");
+  }, [initial]);
+
+  useEffect(() => {
+    loadSettingsAndSys();
+  }, []);
+
+  const nav: {
+    id: Section;
+    label: string;
+    icon: typeof Server;
+    badge?: string | number;
+  }[] = [
+    { id: "daemon", label: "Overview & Daemon", icon: Server },
+    {
+      id: "agents",
+      label: "Agents & Models",
+      icon: Bot,
+      badge: ov.providers.length,
+    },
+    { id: "harness", label: "Resume & Sessions", icon: Workflow },
+    { id: "memory", label: "Memory & Enhancers", icon: Brain },
+    { id: "worktrees", label: "Worktrees & Safety", icon: GitBranch },
+    { id: "access", label: "Public Access", icon: Globe },
+    { id: "sync", label: "Sync", icon: RefreshCw },
+    {
+      id: "vault",
+      label: "Vault & Audit",
+      icon: sys?.counts.toolCalls ? Activity : FolderGit2,
+      badge: sys?.counts.toolCalls,
+    },
   ];
+
   return (
     <Modal title="Settings" onClose={onClose} wide>
-      <div className="mb-4 flex gap-1">
-        {tabs.map(([id, label]) => (
-          <button
-            key={id}
-            onClick={() => setSec(id)}
-            className={`rounded-md px-3 py-1.5 text-xs ${sec === id ? "bg-white/10" : "text-zinc-400 hover:bg-white/5"}`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {sec === "daemon" && (
-        <div>
-          <div className="mb-3 flex items-center gap-2 text-xs">
-            Daemon{" "}
-            <Badge
-              tone={
-                ov.daemon.startsWith("error")
-                  ? "red"
-                  : ov.daemon === "off"
-                    ? "zinc"
-                    : "green"
-              }
-            >
-              {ov.daemon}
-            </Badge>
-          </div>
-          <Row
-            k="Transport"
-            v="Unix socket (0600) — one stdio shim per agent"
-          />
-          <Row k="Socket" v={ov.socket} />
-          <Row k="Vault" v={ov.home} />
-          <Row
-            k="Shim command"
-            v={`${ov.home}/bin/agentmux mcp --agent <id>`}
-          />
-          <Row
-            k="HTTP gateway"
-            v="127.0.0.1:4317/mcp (bearer token; only reachable from outside through a tunnel you start)"
-          />
-          <Row
-            k="Wake safety"
-            v="read-only by default; per-room toggle allows edits; hop limit 3; 5 min timeout"
-          />
-          <UpdateSettings />
-          <div className="mt-5 border-t border-white/5 pt-3 text-[11px] leading-relaxed text-zinc-600">
-            Cursor, ChatGPT and OpenAI, Grok and xAI, Gemini and Google, Claude
-            and Anthropic are trademarks of their respective owners. Their logos
-            are shown only to identify each provider (marks via LobeHub Icons,
-            MIT); Claude Code is shown in Anthropic&apos;s colour without its
-            logo. AgentMux is an independent open-source project and is not
-            affiliated with or endorsed by any of them.
-          </div>
+      <div className="flex min-h-[540px] gap-5">
+        <nav className="w-48 shrink-0 space-y-1 border-r border-white/10 pr-3">
+          {nav.map((item) => {
+            const Icon = item.icon;
+            const active = sec === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setSec(item.id)}
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                  active
+                    ? "bg-white/10 font-medium text-white"
+                    : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
+                }`}
+              >
+                <Icon size={13} className="shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                {item.badge !== undefined && Number(item.badge) > 0 && (
+                  <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="min-w-0 flex-1">
+          {sec === "daemon" && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-xs">
+                Daemon{" "}
+                <Badge
+                  tone={
+                    ov.daemon.startsWith("error")
+                      ? "red"
+                      : ov.daemon === "off"
+                        ? "zinc"
+                        : "green"
+                  }
+                >
+                  {ov.daemon}
+                </Badge>
+              </div>
+
+              {sys && (
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {[
+                    ["Rooms", sys.counts.rooms],
+                    ["Threads", sys.counts.threads],
+                    ["Open tickets", sys.counts.openTickets],
+                    ["Tool calls", sys.counts.toolCalls],
+                  ].map(([lbl, val]) => (
+                    <div
+                      key={String(lbl)}
+                      className="rounded-lg border border-white/10 bg-black/25 p-2.5"
+                    >
+                      <div className="text-[10px] uppercase tracking-wide text-zinc-500">
+                        {lbl}
+                      </div>
+                      <div className="mt-0.5 font-display text-base font-semibold text-zinc-100">
+                        {val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <Row
+                  k="Transport"
+                  v="Unix socket (0600) — one stdio shim per agent"
+                />
+                <Row k="Socket" v={ov.socket} />
+                <Row k="Vault" v={ov.home} />
+                <Row
+                  k="Shim command"
+                  v={`${ov.home}/bin/agentmux mcp --agent <id>`}
+                />
+                <Row
+                  k="HTTP gateway"
+                  v="127.0.0.1:4317/mcp (bearer token; only reachable from outside through a tunnel you start)"
+                />
+                <Row
+                  k="Harness limits"
+                  v={`read-only plans by default · worktree edits · hop limit ${sys?.maxHops ?? 3} · ${sys?.wakeTimeoutSecs ?? 300}s timeout`}
+                />
+              </div>
+
+              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/20 p-3 text-xs">
+                <span className="font-medium text-zinc-200">
+                  Attachment cap
+                </span>
+                <span className="text-zinc-500">Max file size</span>
+                <input
+                  value={mediaCap}
+                  onChange={(e) =>
+                    setMediaCap(e.target.value.replace(/\D/g, ""))
+                  }
+                  className="w-16 select-text rounded-md border border-white/10 bg-black/40 px-2 py-1 text-right font-mono outline-none"
+                />
+                <span className="text-zinc-500">MB</span>
+                <button
+                  className={btn}
+                  onClick={() =>
+                    api
+                      .setSetting("media.max_mb", mediaCap || "50")
+                      .then(() => {
+                        setMediaMsg("Saved.");
+                        loadSettingsAndSys();
+                      })
+                  }
+                >
+                  Save
+                </button>
+                {mediaMsg && (
+                  <span className="text-[11px] text-emerald-300">
+                    {mediaMsg}
+                  </span>
+                )}
+              </div>
+
+              <UpdateSettings />
+              <div className="mt-5 border-t border-white/5 pt-3 text-[11px] leading-relaxed text-zinc-600">
+                Cursor, ChatGPT and OpenAI, Grok and xAI, Gemini and Google,
+                Claude and Anthropic are trademarks of their respective owners.
+                Their logos are shown only to identify each provider (marks via
+                LobeHub Icons, MIT); Claude Code is shown in Anthropic&apos;s
+                colour without its logo. AgentMux is an independent open-source
+                project and is not affiliated with or endorsed by any of them.
+              </div>
+            </div>
+          )}
+
+          {sec === "agents" && (
+            <AgentsModelsPanel
+              ov={ov}
+              settings={settings}
+              onSaved={loadSettingsAndSys}
+            />
+          )}
+          {sec === "harness" && (
+            <HarnessPanel settings={settings} onSaved={loadSettingsAndSys} />
+          )}
+          {sec === "memory" && (
+            <MemoryPanel settings={settings} onSaved={loadSettingsAndSys} />
+          )}
+          {sec === "worktrees" && (
+            <WorktreesSafetyPanel
+              settings={settings}
+              onSaved={loadSettingsAndSys}
+            />
+          )}
+          {sec === "access" && <TunnelPanel />}
+          {sec === "sync" && <SyncPanel />}
+          {sec === "vault" && (
+            <AuditPanel ov={ov} initialSubTab={auditSub} />
+          )}
         </div>
-      )}
-      {sec === "access" && <TunnelPanel />}
-      {sec === "engines" && <EnginesPanel />}
-      {sec === "sync" && <SyncPanel />}
-      {sec === "vault" && <Vault />}
-      {sec === "inspector" && <Inspector />}
+      </div>
     </Modal>
   );
 }

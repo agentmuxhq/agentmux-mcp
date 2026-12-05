@@ -285,7 +285,14 @@ fn outline(vault: &Vault, session: &str, msgs: &[Value], title: &str) -> Result<
             }
         }
     }
-    let decisions: Vec<String> = msgs
+    let mut decisions: Vec<String> = vault
+        .thread_facts(session, 12)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f["kind"] == "decision")
+        .filter_map(|f| f["content"].as_str().map(|s| format!("- {}", clip(s, 200))))
+        .collect();
+    for line in msgs
         .iter()
         .filter(|m| m["type"] == "a2a_reply")
         .filter_map(|m| m["text"].as_str())
@@ -295,8 +302,14 @@ fn outline(vault: &Vault, session: &str, msgs: &[Value], title: &str) -> Result<
             ["decid", "agreed", "we will", "we'll", "going with", "chose", "use ", "should "].iter().any(|k| l.contains(k))
         })
         .map(|l| format!("- {}", clip(l, 200)))
-        .take(6)
-        .collect();
+    {
+        if decisions.len() >= 6 {
+            break;
+        }
+        if !decisions.contains(&line) {
+            decisions.push(line);
+        }
+    }
     // Read the rows first: naming agents needs the vault lock again.
     let open_rows: Vec<(String, String, String)> = {
         let c = vault.conn();

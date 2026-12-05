@@ -164,7 +164,15 @@ impl Provider for ManifestProvider {
         ProviderInfo { id: m.id.clone(), name: m.name.clone(), color: m.color.clone(), hint: "Custom provider · ~/.agentmux/providers".into() }
     }
     fn caps(&self) -> Capabilities {
-        Capabilities { multi_instance: false, remote_access: false, wake: if self.0.wake.is_some() { "cli" } else { "inbox" }, context_hook: false }
+        let has_wake = self.0.wake.is_some();
+        Capabilities {
+            multi_instance: false,
+            remote_access: false,
+            wake: if has_wake { "cli" } else { "inbox" },
+            context_hook: false,
+            default_connection: if has_wake { "cli" } else { "inbox" },
+            supported_connections: if has_wake { &["cli"] } else { &["inbox"] },
+        }
     }
     fn detect(&self) -> (bool, String) {
         match find_bin(&self.0.detect.binary) {

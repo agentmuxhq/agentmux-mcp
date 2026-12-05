@@ -195,14 +195,103 @@ async fn send_message(
     text: String,
     then: Option<String>,
     attachments: Option<Vec<Value>>,
+    model: Option<String>,
+    plan_mode: Option<bool>,
 ) -> Result<String, String> {
     let ws = room_workspace(&state.core, &room)?;
     let then = then.filter(|t| !t.is_empty() && t != "none");
     let (ids, desc) = store_ui_attachments(&state.core, &attachments)?;
     let text = if desc.is_empty() { text } else { format!("{text}\n{desc}") };
-    let opts = agentmux_core::AskOpts { attachments: ids, ..Default::default() };
+    let model = model.filter(|m| !m.trim().is_empty());
+    state.core.preflight_ping(&to, true, session.as_deref()).await.map_err(err)?;
+    let opts = agentmux_core::AskOpts {
+        attachments: ids,
+        model,
+        profile_confirmed: true,
+        plan_mode: plan_mode.unwrap_or(false),
+        ..Default::default()
+    };
     // The UI sends into the session you're looking at.
     state.core.start_ticket_with(&user_ctx(&ws), Some(&room), session.as_deref(), &to, &text, then, &opts).map_err(err)
+}
+
+#[tauri::command]
+async fn check_provider_health(
+    state: State<'_, AppState>,
+    agent: Option<String>,
+    refresh: Option<bool>,
+) -> Result<Value, String> {
+    let force = refresh.unwrap_or(false);
+    if let Some(id) = agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let one = agentmux_core::providers::ping_health(&state.core.vault, id, force)
+            .await
+            .map_err(err)?;
+        let _ = state.core.emit("health", serde_json::to_value(&one).unwrap_or(Value::Null));
+        serde_json::to_value(vec![one]).map_err(err)
+    } else {
+        let all = agentmux_core::providers::ping_all_health(&state.core.vault, force)
+            .await
+            .map_err(err)?;
+        serde_json::to_value(all).map_err(err)
+    }
+}
+
+#[tauri::command]
+fn cancel_ticket(state: State<'_, AppState>, ticket_id: String) -> Result<bool, String> {
+    state.core.cancel_ticket(&ticket_id).map_err(err)
+}
+
+#[tauri::command]
+fn save_ui_state(
+    state: State<'_, AppState>,
+    message_id: String,
+    block_index: i64,
+    form_state: Value,
+    status: String,
+    action_ticket_id: Option<String>,
+    result_note: Option<String>,
+) -> Result<Value, String> {
+    let saved = state
+        .core
+        .vault
+        .save_ui_state(
+            &message_id,
+            block_index,
+            &form_state,
+            &status,
+            action_ticket_id.as_deref(),
+            result_note.as_deref(),
+        )
+        .map_err(err)?;
+    state.core.emit("ui_state", saved.clone());
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn list_agent_models(agent: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || agentmux_core::providers::list_models(&agent))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_provider_usage(
+    state: State<'_, AppState>,
+    agent: Option<String>,
+    refresh: Option<bool>,
+) -> Result<Value, String> {
+    let force = refresh.unwrap_or(false);
+    if let Some(id) = agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let one = agentmux_core::providers::get_usage(&state.core.vault, id, force)
+            .await
+            .map_err(err)?;
+        serde_json::to_value(vec![one]).map_err(err)
+    } else {
+        let all = agentmux_core::providers::get_all_usage(&state.core.vault, force)
+            .await
+            .map_err(err)?;
+        serde_json::to_value(all).map_err(err)
+    }
 }
 
 /// Ask everyone in the thread at once (a group message). Returns the tickets started.
@@ -217,7 +306,11 @@ async fn ask_all(state: State<'_, AppState>, room: String, session: String, text
     let text = if desc.is_empty() { text } else { format!("{text}\n{desc}") };
     let mut out = vec![];
     for (i, m) in members.iter().enumerate() {
-        let opts = agentmux_core::AskOpts { attachments: if i == 0 { ids.clone() } else { vec![] }, ..Default::default() };
+        if let Err(e) = state.core.preflight_ping(m, true, Some(&session)).await {
+            tracing::warn!("skipping @{m} in ask_all: {e}");
+            continue;
+        }
+        let opts = agentmux_core::AskOpts { attachments: if i == 0 { ids.clone() } else { vec![] }, profile_confirmed: true, ..Default::default() };
         match state.core.start_ticket_with(&user_ctx(&ws), Some(&room), Some(&session), m, &text, None, &opts) {
             Ok(t) => out.push(json!({"to": m, "ticket": t})),
             Err(e) => out.push(json!({"to": m, "error": e.to_string()})),
@@ -226,12 +319,9 @@ async fn ask_all(state: State<'_, AppState>, room: String, session: String, text
     Ok(json!(out))
 }
 
-/// Settings the UI may read and change directly (everything else has its own command).
-const UI_SETTINGS: &[&str] = &["media.max_mb", "rooms.wake_on_change", "engine.guard.threshold", "resume.enabled", "resume.codex_desktop", "resume.claude_code", "resume.gemini_cli", "resume.agent_sessions"];
-
 #[tauri::command]
 fn get_app_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
-    if !UI_SETTINGS.contains(&key.as_str()) {
+    if !config::is_mutable_setting(&key) {
         return Err(format!("'{key}' isn't a UI setting"));
     }
     state.core.vault.setting(&key).map_err(err)
@@ -239,10 +329,159 @@ fn get_app_setting(state: State<'_, AppState>, key: String) -> Result<Option<Str
 
 #[tauri::command]
 fn set_app_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
-    if !UI_SETTINGS.contains(&key.as_str()) {
+    if !config::is_mutable_setting(&key) {
         return Err(format!("'{key}' isn't a UI setting"));
     }
     state.core.vault.set_setting(&key, &value).map_err(err)
+}
+
+#[tauri::command]
+fn get_all_settings(state: State<'_, AppState>) -> Result<Value, String> {
+    let mut map = serde_json::Map::new();
+    for k in config::UI_SETTINGS {
+        map.insert((*k).to_string(), json!(state.core.vault.setting(k).map_err(err)?));
+    }
+    for p in agentmux_core::providers::all() {
+        let id = p.info().id;
+        if p.caps().wake == "cli" {
+            for kind in ["plan", "execute"] {
+                let k = format!("model.{id}.{kind}");
+                if let Some(v) = state.core.vault.setting(&k).map_err(err)? {
+                    map.insert(k, json!(v));
+                }
+            }
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+#[tauri::command]
+fn get_system_status(state: State<'_, AppState>) -> Result<Value, String> {
+    let mut snap = state.core.vault.system_snapshot(None).map_err(err)?;
+    snap["providers"] = json!(state.core.vault.providers().map_err(err)?);
+    snap["engines"] = agentmux_core::engines::status(&state.core.vault);
+    snap["wakeTimeoutSecs"] = json!(config::wake_timeout_secs());
+    snap["maxHops"] = json!(config::MAX_HOPS);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn get_recent_activity(
+    state: State<'_, AppState>,
+    agent: Option<String>,
+    session: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let lim = limit.unwrap_or(30).clamp(1, 100);
+    let ag = agent.as_deref().filter(|s| !s.trim().is_empty());
+    let se = session.as_deref().filter(|s| !s.trim().is_empty());
+    let tool_calls = state.core.vault.recent_tool_calls(lim, ag, se).map_err(err)?;
+    let runs = state.core.vault.recent_runs(lim, ag, se).map_err(err)?;
+    let decisions = state.core.vault.decisions(lim as i64).map_err(err)?;
+    Ok(json!({"toolCalls": tool_calls, "runs": runs, "decisions": decisions}))
+}
+
+#[tauri::command]
+fn get_memory_status(state: State<'_, AppState>) -> Result<Value, String> {
+    let counts = state.core.vault.memory_snapshot(None).map_err(err)?;
+    let engines = agentmux_core::engines::status(&state.core.vault);
+    let rules = state.core.vault.list_learned_rules(None).map_err(err)?;
+    let stats = agentmux_core::router::stats(&state.core.vault).unwrap_or(json!({}));
+    Ok(json!({
+        "counts": counts,
+        "engines": engines,
+        "learnedRules": rules,
+        "routerStats": stats,
+        "contextBudgetBytes": state.core.vault.setting("brief.context_max_bytes").ok().flatten().and_then(|v| v.parse::<usize>().ok()).unwrap_or(agentmux_core::brief::CONTEXT_MAX),
+        "deltaBudgetBytes": state.core.vault.setting("brief.delta_max_bytes").ok().flatten().and_then(|v| v.parse::<usize>().ok()).unwrap_or(agentmux_core::brief::DELTA_MAX),
+    }))
+}
+
+#[tauri::command]
+fn list_agent_memories(
+    state: State<'_, AppState>,
+    agent: Option<String>,
+    scope: Option<String>,
+    room: Option<String>,
+) -> Result<Value, String> {
+    let rows = state
+        .core
+        .vault
+        .list_agent_memory(
+            agent.as_deref().filter(|s| !s.trim().is_empty()),
+            scope.as_deref().filter(|s| !s.trim().is_empty()),
+            room.as_deref().filter(|s| !s.trim().is_empty()),
+        )
+        .map_err(err)?;
+    Ok(json!(rows))
+}
+
+#[tauri::command]
+fn save_agent_memory(
+    state: State<'_, AppState>,
+    agent: String,
+    scope: String,
+    room: Option<String>,
+    session: Option<String>,
+    kind: String,
+    key: String,
+    content: String,
+) -> Result<Value, String> {
+    state
+        .core
+        .vault
+        .upsert_agent_memory(
+            &agent,
+            &scope,
+            room.as_deref(),
+            session.as_deref(),
+            &kind,
+            &key,
+            &content,
+        )
+        .map_err(err)
+}
+
+#[tauri::command]
+fn delete_agent_memory(state: State<'_, AppState>, id_or_key: String, agent: Option<String>) -> Result<usize, String> {
+    state
+        .core
+        .vault
+        .delete_agent_memory(agent.as_deref().filter(|s| !s.trim().is_empty()), &id_or_key)
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn list_worktrees(state: State<'_, AppState>) -> Result<Value, String> {
+    let v = state.core.vault.clone();
+    tokio::task::spawn_blocking(move || agentmux_core::worktree::list_all_worktrees(&v))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn prune_worktree(state: State<'_, AppState>, path: String, force: Option<bool>) -> Result<(), String> {
+    let v = state.core.vault.clone();
+    tokio::task::spawn_blocking(move || agentmux_core::worktree::prune_worktree(&v, &path, force.unwrap_or(false)))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+fn list_learned_rules(state: State<'_, AppState>) -> Result<Value, String> {
+    Ok(json!(state.core.vault.list_learned_rules(None).map_err(err)?))
+}
+
+#[tauri::command]
+fn list_thread_facts(state: State<'_, AppState>, limit: Option<usize>) -> Result<Value, String> {
+    Ok(json!(state.core.vault.recent_thread_facts(limit.unwrap_or(30).clamp(1, 100)).map_err(err)?))
+}
+
+#[tauri::command]
+fn clear_learned_rule(state: State<'_, AppState>, room_id: String, topic: String) -> Result<usize, String> {
+    state.core.vault.clear_learned_rule(&room_id, &topic).map_err(err)
 }
 
 /// Questions still open, from the vault (the source of truth: another AgentMux process may be
@@ -276,6 +515,234 @@ async fn engines_test(state: State<'_, AppState>, role: String) -> Result<String
 #[tauri::command]
 fn router_stats(state: State<'_, AppState>) -> Result<Value, String> {
     agentmux_core::router::stats(&state.core.vault).map_err(err)
+}
+
+#[tauri::command]
+fn get_local_router_status(state: State<'_, AppState>) -> Value {
+    agentmux_core::local_router::status(&state.core.vault)
+}
+
+#[tauri::command]
+fn export_router_labels(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    state.core.vault.export_resolved_route_labels().map_err(err)
+}
+
+#[tauri::command]
+fn list_thread_plans(state: State<'_, AppState>, session: String) -> Result<Vec<Value>, String> {
+    state.core.vault.list_plans(&session).map_err(err)
+}
+
+#[tauri::command]
+fn get_thread_plan(state: State<'_, AppState>, plan_id: String) -> Result<Option<Value>, String> {
+    state.core.vault.get_plan(&plan_id).map_err(err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn save_thread_plan(
+    state: State<'_, AppState>,
+    session: String,
+    title: String,
+    overview: Option<String>,
+    body_md: String,
+    agent: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    params: Option<Value>,
+    goals: Option<Vec<String>>,
+    todos: Option<Vec<agentmux_core::plans::PlanTodo>>,
+    questions: Option<Vec<agentmux_core::plans::PlanQuestion>>,
+) -> Result<Value, String> {
+    let plan = state
+        .core
+        .vault
+        .save_plan(
+            &session,
+            &title,
+            overview.as_deref().unwrap_or(""),
+            &body_md,
+            agent.as_deref(),
+            model.as_deref(),
+            reasoning_effort.as_deref(),
+            params.as_ref(),
+            &goals.unwrap_or_default(),
+            &todos.unwrap_or_default(),
+            &questions.unwrap_or_default(),
+            "user",
+            None,
+        )
+        .map_err(err)?;
+    state.core.emit("plan", json!({
+        "sessionId": session,
+        "planId": plan["id"],
+        "action": "created",
+        "needsClarification": plan["status"] == "needs_clarification",
+    }));
+    Ok(plan)
+}
+
+#[tauri::command]
+async fn answer_plan_questions(
+    state: State<'_, AppState>,
+    plan_id: String,
+    answers: Vec<Value>,
+    refine: Option<bool>,
+) -> Result<Value, String> {
+    let plan = state.core.vault.get_plan(&plan_id).map_err(err)?.ok_or_else(|| format!("unknown plan '{plan_id}'"))?;
+    let room = plan["roomId"].as_str().unwrap_or("");
+    let ws = room_workspace(&state.core, room).unwrap_or_default();
+    state
+        .core
+        .answer_plan_questions(&user_ctx(&ws), &plan_id, answers, refine.unwrap_or(true))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn update_thread_plan(state: State<'_, AppState>, plan_id: String, patch: Value) -> Result<Value, String> {
+    let updated = state.core.vault.update_plan(&plan_id, &patch).map_err(err)?;
+    state.core.emit("plan", json!({"sessionId": updated["sessionId"], "planId": plan_id, "action": "updated"}));
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_thread_plan(state: State<'_, AppState>, plan_id: String) -> Result<bool, String> {
+    let existing = state.core.vault.get_plan(&plan_id).map_err(err)?;
+    let ok = state.core.vault.delete_plan(&plan_id).map_err(err)?;
+    if ok {
+        if let Some(sess) = existing.as_ref().and_then(|p| p["sessionId"].as_str()) {
+            state.core.emit("plan", json!({"sessionId": sess, "planId": plan_id, "action": "deleted"}));
+        }
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn execute_thread_plan(
+    state: State<'_, AppState>,
+    plan_id: String,
+    agent: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    params: Option<Value>,
+    use_worktree: Option<bool>,
+    mode: Option<String>,
+    wait_s: Option<u64>,
+) -> Result<Value, String> {
+    let plan = state.core.vault.get_plan(&plan_id).map_err(err)?.ok_or_else(|| format!("unknown plan '{plan_id}'"))?;
+    let room = plan["roomId"].as_str().unwrap_or("");
+    let ws = room_workspace(&state.core, room).unwrap_or_default();
+    let exec_mode = mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| if use_worktree.unwrap_or(false) { "worktree" } else { "review" });
+    state
+        .core
+        .execute_plan_with_mode(
+            &user_ctx(&ws),
+            &plan_id,
+            agent.as_deref(),
+            model.as_deref(),
+            reasoning_effort.as_deref(),
+            params.as_ref(),
+            exec_mode,
+            wait_s.unwrap_or(0),
+        )
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn get_thread_approval(state: State<'_, AppState>, session: String) -> Result<Value, String> {
+    Ok(state.core.vault.approval(&session).map_err(err)?.unwrap_or(Value::Null))
+}
+
+#[tauri::command]
+async fn approve_thread(
+    state: State<'_, AppState>,
+    thread: String,
+    action: String,
+    instruction: Option<String>,
+    use_worktree: Option<bool>,
+) -> Result<Value, String> {
+    let sess = state.core.resolve_thread_ref("user", &thread).map_err(err)?;
+    let room = state.core.vault.session_room(&sess).map_err(err)?.unwrap_or_default();
+    let ws = if room.is_empty() { ".".into() } else { room_workspace(&state.core, &room).unwrap_or_else(|_| ".".into()) };
+    state
+        .core
+        .approve_thread(&user_ctx(&ws), &thread, &action, instruction.as_deref(), use_worktree.unwrap_or(true), None, 0)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_thread_diff(state: State<'_, AppState>, session: String) -> Result<Value, String> {
+    let v = state.core.vault.clone();
+    tokio::task::spawn_blocking(move || agentmux_core::worktree::worktree_diff(&v, &session))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn review_worktree_file(
+    state: State<'_, AppState>,
+    session: String,
+    repo: String,
+    path: String,
+    action: String,
+) -> Result<Value, String> {
+    let core = state.core.clone();
+    let sess = session.clone();
+    let res = tokio::task::spawn_blocking(move || agentmux_core::worktree::review_file(&core.vault, &sess, &repo, &path, &action))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    state.core.emit("context", json!({"session": session}));
+    Ok(res)
+}
+
+#[tauri::command]
+async fn review_worktree_hunk(
+    state: State<'_, AppState>,
+    session: String,
+    repo: String,
+    path: String,
+    hunk_index: usize,
+    action: String,
+) -> Result<Value, String> {
+    let core = state.core.clone();
+    let sess = session.clone();
+    let res = tokio::task::spawn_blocking(move || agentmux_core::worktree::review_hunk(&core.vault, &sess, &repo, &path, hunk_index, &action))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    state.core.emit("context", json!({"session": session}));
+    Ok(res)
+}
+
+#[tauri::command]
+async fn review_worktree_all(
+    state: State<'_, AppState>,
+    session: String,
+    repo: String,
+    action: String,
+) -> Result<Value, String> {
+    let core = state.core.clone();
+    let sess = session.clone();
+    let res = tokio::task::spawn_blocking(move || agentmux_core::worktree::review_all(&core.vault, &sess, &repo, &action))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    state.core.emit("context", json!({"session": session}));
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_handoff_brief(state: State<'_, AppState>, session: String, target_agent: Option<String>) -> Result<String, String> {
+    agentmux_core::brief::handoff_brief(&state.core.vault, &session, target_agent.as_deref()).map_err(err)
 }
 
 /// A thread's contextual summary; `refresh` rebuilds it now.
@@ -513,6 +980,160 @@ async fn grok_webhook_test(state: State<'_, AppState>, agent: Option<String>) ->
         .await
         .map_err(err)?;
     Ok(run.map(|r| format!("Webhook accepted (run {r})")).unwrap_or_else(|| "Webhook accepted".into()))
+}
+
+#[tauri::command]
+fn open_isolated_login(state: State<'_, AppState>, profile_id: String) -> Result<String, String> {
+    let (bin, args, next) = agentmux_core::wakers::login_command(&profile_id)
+        .ok_or_else(|| format!("AgentMux doesn't have a CLI login command for @{profile_id}."))?;
+    let sh = |x: &str| format!("'{}'", x.replace('\'', "'\\''"));
+    let penv = agentmux_core::auth::profile_env(&state.core.vault, &profile_id);
+    let env_prefix = penv
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "CODEX_HOME" | "CLAUDE_CONFIG_DIR" | "GEMINI_CLI_HOME" | "CURSOR_CONFIG_DIR" | "HERMES_HOME"))
+        .map(|(k, v)| format!("{k}={}", sh(v)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cmd = std::iter::once(sh(&bin.to_string_lossy()))
+        .chain(args.iter().map(|a| sh(a)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line = if env_prefix.is_empty() { cmd } else { format!("{env_prefix} {cmd}") };
+    let script = format!(
+        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+        line.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let st = std::process::Command::new("osascript").arg("-e").arg(&script).status().map_err(err)?;
+    if !st.success() {
+        return Err("couldn't open Terminal".into());
+    }
+    Ok(format!("Terminal opened for @{profile_id}. {next}."))
+}
+
+#[tauri::command]
+fn add_profile(state: State<'_, AppState>, family: String, name: String, connection_method: Option<String>) -> Result<String, String> {
+    let id = state
+        .core
+        .vault
+        .add_profile(&family, &name, connection_method.as_deref())
+        .map_err(err)?;
+    state.core.emit("provider_connected", json!({"id": id}));
+    Ok(id)
+}
+
+#[tauri::command]
+async fn remove_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let (vault, gw, core) = (state.core.vault.clone(), state.gateway.clone(), state.core.clone());
+    let is_remote = agentmux_core::providers::remote_access(&id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = vault.remove_profile(&id).map_err(err)?;
+        let _ = agentmux_core::auth::clear_profile_auth(&vault, &id);
+        if is_remote {
+            let _ = webhook::forget(&vault, &id, &removed);
+            let _ = gw.forget(&id, &removed);
+        }
+        core.emit("provider_connected", json!({"id": id}));
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(err)??;
+    if is_remote && external(&state) {
+        let _ = daemon::control_request("tokens.reload").await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_family_connection(state: State<'_, AppState>, family: String, method: String) -> Result<(), String> {
+    agentmux_core::providers::set_family_connection_method(&state.core.vault, &family, &method).map_err(err)?;
+    state.core.emit("provider_connected", json!({"id": family}));
+    Ok(())
+}
+
+#[tauri::command]
+fn set_family_multi_profile(state: State<'_, AppState>, family: String, on: bool) -> Result<(), String> {
+    agentmux_core::providers::set_family_multi_profile(&state.core.vault, &family, on).map_err(err)?;
+    state.core.emit("provider_connected", json!({"id": family}));
+    Ok(())
+}
+
+#[tauri::command]
+fn get_profile_auth(state: State<'_, AppState>, profile_id: String) -> Result<Value, String> {
+    agentmux_core::auth::auth_status(&state.core.vault, &profile_id).map_err(err)
+}
+
+#[tauri::command]
+fn configure_oauth_client(
+    state: State<'_, AppState>,
+    family: String,
+    auth_url: Option<String>,
+    token_url: Option<String>,
+    client_id: String,
+    scopes: Option<String>,
+) -> Result<Value, String> {
+    agentmux_core::auth::configure_oauth_client(
+        &state.core.vault,
+        &family,
+        auth_url.as_deref(),
+        token_url.as_deref(),
+        &client_id,
+        scopes.as_deref(),
+    )
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn start_profile_oauth(state: State<'_, AppState>, profile_id: String, open_browser: Option<bool>) -> Result<Value, String> {
+    agentmux_core::auth::start_pkce_flow(&state.core, &profile_id, open_browser.unwrap_or(true))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn save_profile_token(
+    state: State<'_, AppState>,
+    profile_id: String,
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: Option<String>,
+    account_label: Option<String>,
+) -> Result<Value, String> {
+    let res = agentmux_core::auth::save_oauth_token(
+        &state.core.vault,
+        &profile_id,
+        &access_token,
+        refresh_token.as_deref(),
+        expires_at.as_deref(),
+        account_label.as_deref(),
+    )
+    .map_err(err)?;
+    state.core.emit("provider_connected", json!({"id": profile_id}));
+    Ok(res)
+}
+
+#[tauri::command]
+fn save_profile_api_key(
+    state: State<'_, AppState>,
+    profile_id: String,
+    api_key: String,
+    base_url: Option<String>,
+) -> Result<Value, String> {
+    let res = agentmux_core::auth::save_api_key(
+        &state.core.vault,
+        &profile_id,
+        &api_key,
+        base_url.as_deref(),
+    )
+    .map_err(err)?;
+    state.core.emit("provider_connected", json!({"id": profile_id}));
+    Ok(res)
+}
+
+#[tauri::command]
+fn clear_profile_auth(state: State<'_, AppState>, profile_id: String) -> Result<Value, String> {
+    let res = agentmux_core::auth::clear_profile_auth(&state.core.vault, &profile_id).map_err(err)?;
+    state.core.emit("provider_connected", json!({"id": profile_id}));
+    Ok(res)
 }
 
 /// Another Grok bot contact: its own id, token, webhook and inbox.
@@ -850,9 +1471,14 @@ pub(crate) fn show_main(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(any(debug_assertions, feature = "wdio-e2e"))]
+    let builder = builder
+        .plugin(tauri_plugin_wdio::init())
+        .plugin(tauri_plugin_wdio_webdriver::init());
+    builder
         .on_window_event(|window, event| {
             // Closing the window hides it; the daemon keeps serving agents from the tray.
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -938,6 +1564,11 @@ pub fn run() {
             }
             let vault = core.vault.clone();
             tauri::async_runtime::spawn_blocking(move || connectors::adopt_context_hooks(&vault));
+            let c_sweep = core.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                c_sweep.sweep_stale();
+            });
 
             let update_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             // Quiet background check: ~10 s after launch, then every 6 h. Errors stay silent.
@@ -1026,6 +1657,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_overview,
             detect_providers,
+            list_agent_models,
+            get_provider_usage,
+            check_provider_health,
+            cancel_ticket,
+            save_ui_state,
             connect_provider,
             disconnect_provider,
             set_provider_option,
@@ -1037,9 +1673,37 @@ pub fn run() {
             ticket_status,
             get_app_setting,
             set_app_setting,
+            get_all_settings,
+            get_system_status,
+            get_recent_activity,
+            get_memory_status,
+            list_agent_memories,
+            save_agent_memory,
+            delete_agent_memory,
+            list_worktrees,
+            prune_worktree,
+            list_learned_rules,
+            list_thread_facts,
+            clear_learned_rule,
             engines_configure,
             engines_test,
             router_stats,
+            get_local_router_status,
+            export_router_labels,
+            list_thread_plans,
+            get_thread_plan,
+            save_thread_plan,
+            answer_plan_questions,
+            update_thread_plan,
+            delete_thread_plan,
+            execute_thread_plan,
+            get_thread_approval,
+            approve_thread,
+            get_thread_diff,
+            review_worktree_file,
+            review_worktree_hunk,
+            review_worktree_all,
+            get_handoff_brief,
             thread_summary,
             room_brief,
             memory_search,
@@ -1064,6 +1728,17 @@ pub fn run() {
             grok_webhook_test,
             add_bot,
             remove_bot,
+            add_profile,
+            remove_profile,
+            set_family_connection,
+            set_family_multi_profile,
+            get_profile_auth,
+            configure_oauth_client,
+            start_profile_oauth,
+            save_profile_token,
+            save_profile_api_key,
+            clear_profile_auth,
+            open_isolated_login,
             rename_agent,
             set_bot_can_ask,
             sync_status,
@@ -1098,6 +1773,11 @@ pub fn run() {
             install_update,
             gateway_rotate_token,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AgentMux");
+        .build(tauri::generate_context!())
+        .expect("error while building AgentMux")
+        .run(|_app, ev| {
+            if let tauri::RunEvent::Exit = ev {
+                agentmux_core::local_router::shutdown();
+            }
+        });
 }
