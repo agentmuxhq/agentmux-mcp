@@ -803,6 +803,70 @@ export default function TunnelPanel({
           )}
         </div>
       )}
+      <OwnerWebTokenCard />
+    </div>
+  );
+}
+
+function OwnerWebTokenCard() {
+  const [status, setStatus] = useState<{
+    configured: boolean;
+    hint: string;
+    webEnabled: boolean;
+    hasWebBundle: boolean;
+  } | null>(null);
+  const [revealed, setRevealed] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    api.ownerTokenStatus().then(setStatus).catch(() => {});
+  }, []);
+
+  return (
+    <div className="rounded-lg border border-white/10 p-3 text-xs space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="font-medium text-zinc-200">
+          Browser Owner Session (Standalone Web UI)
+        </span>
+        {status?.hint && (
+          <span className="font-mono text-[10.5px] text-zinc-500">
+            {status.hint}
+          </span>
+        )}
+      </div>
+      <div className="text-[11px] text-zinc-500">
+        Unlocks the embedded Web UI on <code className="rounded bg-white/10 px-1">meshbot daemon --web</code> (separate from Remote Bot MCP &amp; Routine Webhook secrets).
+      </div>
+      {revealed && (
+        <div className="flex items-center gap-2 rounded bg-black/40 p-2 font-mono text-[11px] text-emerald-200">
+          <span className="min-w-0 flex-1 select-text break-all">{revealed}</span>
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard?.writeText(revealed);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1200);
+            }}
+            className="shrink-0 text-zinc-400 hover:text-white"
+            title="Copy Owner Token"
+          >
+            {copied ? <Check size={13} /> : <Copy size={13} />}
+          </button>
+        </div>
+      )}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          className={btn}
+          onClick={async () => {
+            const res = await api.rotateOwnerToken();
+            setRevealed(res.token);
+            api.ownerTokenStatus().then(setStatus).catch(() => {});
+          }}
+        >
+          <RefreshCw size={11} /> Rotate Owner Token
+        </button>
+      </div>
     </div>
   );
 }

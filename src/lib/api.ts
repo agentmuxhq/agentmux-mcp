@@ -171,19 +171,28 @@ const FALLBACK: CatalogEntry[] = [
 ];
 
 let known: Provider[] = [];
+let knownBots: BotConfig[] = [];
 let catalog: CatalogEntry[] = FALLBACK;
 /** Called whenever the overview refreshes so names/colours of added bots and custom providers resolve everywhere. */
-export const setKnownProviders = (ps: Provider[], cat?: CatalogEntry[]) => {
+export const setKnownProviders = (
+  ps: Provider[],
+  cat?: CatalogEntry[],
+  bots?: BotConfig[],
+) => {
   known = ps;
   if (cat?.length) catalog = cat;
+  if (bots) knownBots = bots;
 };
 export const getCatalog = () => catalog;
+export const getKnownBots = () => knownBots;
 
-/** The provider type an agent id belongs to: `grok:job-hunter` → grok. */
+/** The provider type an agent id belongs to: `grok:job-hunter` → grok, `bot:cursor-rev` → cursor. */
 export function providerOf(id: string): CatalogEntry | undefined {
-  const base = id.split(":")[0];
+  const bot = knownBots.find((b) => b.id === id);
+  const lookupId = bot ? bot.primaryProvider : id;
+  const base = lookupId.split(":")[0];
   return (
-    catalog.find((c) => c.id === id) ??
+    catalog.find((c) => c.id === lookupId) ??
     catalog.find((c) => c.id === base)
   );
 }
@@ -274,18 +283,26 @@ export function agentMeta(id: string): {
   handle: string;
   color: string;
   subtitle: string | null;
+  providerId: string;
+  role?: string;
 } {
+  const bot = knownBots.find((b) => b.id === id);
   const p = known.find((x) => x.id === id);
   const type = providerOf(id);
-  const name = p?.name ?? type?.name ?? id;
+  const name = bot?.name ?? p?.name ?? type?.name ?? id;
+  const roleTag =
+    bot && !bot.isDefault ? `${bot.role} · ${type?.name ?? bot.primaryProvider}` : null;
   return {
     name,
     handle: `@${id}`,
-    color: type?.color ?? "#6B7280",
+    color: bot?.color ?? type?.color ?? "#6B7280",
     subtitle:
-      type?.multiInstance && type.id !== id && name !== type.name
+      roleTag ??
+      (type?.multiInstance && type.id !== id && name !== type.name
         ? type.name
-        : null,
+        : null),
+    providerId: bot?.primaryProvider ?? id,
+    role: bot?.role,
   };
 }
 
@@ -366,11 +383,58 @@ export interface Room {
   sessions: Session[];
   context: { notes?: string; terminal?: string; diff?: string };
 }
+export type BotRole = "coder" | "reviewer" | "researcher" | "architect" | "custom";
+export type HarnessKind = "native" | "hermes" | "remote";
+export interface BotModelSlot {
+  providerId: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
+}
+export interface BotConfig {
+  id: string;
+  name: string;
+  avatar: string | null;
+  color: string | null;
+  role: BotRole;
+  harness: HarnessKind;
+  primaryProvider: string;
+  primaryModel: string | null;
+  primaryEffort: string | null;
+  fallbacks: BotModelSlot[];
+  auxiliaryProvider: string | null;
+  auxiliaryModel: string | null;
+  canEdit: boolean;
+  allowedPaths: string[];
+  deniedCommands: string[];
+  dos: string[];
+  donts: string[];
+  memoryCharLimit: number;
+  isDefault: boolean;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface BotFiles {
+  soulMd: string;
+  rulesMd: string;
+  memoryMd: string;
+  memoryChars: number;
+  memoryLimit: number;
+  dir: string;
+}
+export interface FallbackMeta {
+  fallbackFrom: string;
+  fallbackReason: string;
+  usedProvider: string;
+  usedModel?: string | null;
+  harness?: string | null;
+}
 export interface Overview {
   daemon: string;
   socket: string;
   home: string;
   providers: Provider[];
+  bots?: BotConfig[];
   catalog: CatalogEntry[];
   rooms: Room[];
 }
@@ -429,6 +493,7 @@ export interface Message {
   codeBlock: string | null;
   ticketId: string | null;
   model?: string | null;
+  fallbackMeta?: FallbackMeta | null;
   createdAt: string;
   uiStates?: Record<string, UiBlockState>;
 }
@@ -535,13 +600,21 @@ export interface DiffFile {
   binary: boolean;
   additions: number;
   deletions: number;
+  reviewStatus?: "pending" | "accepted" | "rejected" | "committed";
   hunks: DiffHunk[];
 }
 export interface RepoDiff {
   repo: string;
   repoName: string;
   worktree: string;
+  mode?: "worktree" | "inplace";
+  snapshotId?: string;
   branch: string;
+  mainBranch?: string;
+  remoteName?: string;
+  remoteUrl?: string;
+  aheadCount?: number;
+  approvedFiles?: string[];
   baseOid: string | null;
   activeLease: string | null;
   latestCheck: { passed: boolean; output: string } | null;
@@ -549,9 +622,27 @@ export interface RepoDiff {
   deletions: number;
   files: DiffFile[];
 }
+export interface RunSnapshotSummary {
+  id: string;
+  ticketId: string;
+  planId: string | null;
+  agent: string;
+  mode: string;
+  status: "capturing" | "active" | "rewound" | "committed" | "empty";
+  createdAt: string;
+  finishedAt: string | null;
+  fileCount: number;
+}
+export interface FileDiffPair {
+  path: string;
+  binary: boolean;
+  beforeText: string;
+  afterText: string;
+}
 export interface ThreadDiff {
   sessionId: string;
   repos: RepoDiff[];
+  snapshots?: RunSnapshotSummary[];
   totalFiles: number;
   totalAdditions: number;
   totalDeletions: number;
@@ -751,20 +842,91 @@ export interface MuxEvent {
     | "tunnel"
     | "health"
     | "ui_state"
-    | "plan";
+    | "plan"
+    | "browser"
+    | "routine"
+    | "bot";
   data: any;
 }
 
 export const inTauri = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-const call = <T>(cmd: string, args?: Record<string, unknown>) => {
-  const globalInvoke = (
-    window as unknown as {
-      __TAURI__?: { core?: { invoke?: typeof invoke } };
-    }
-  ).__TAURI__?.core?.invoke;
-  return (globalInvoke ?? invoke)<T>(cmd, args);
+export const IS_WEB_MODE = () => !inTauri();
+
+type AuthListener = () => void;
+const authListeners = new Set<AuthListener>();
+export const onWebAuthRequired = (cb: AuthListener) => {
+  authListeners.add(cb);
+  return () => {
+    authListeners.delete(cb);
+  };
+};
+
+let webBearerToken: string | null =
+  typeof window !== "undefined"
+    ? window.sessionStorage?.getItem("meshbot_owner_token") || null
+    : null;
+
+export function setWebBearerToken(token: string | null) {
+  webBearerToken = token;
+  if (typeof window !== "undefined") {
+    if (token) window.sessionStorage?.setItem("meshbot_owner_token", token);
+    else window.sessionStorage?.removeItem("meshbot_owner_token");
+  }
+}
+
+const call = async <T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> => {
+  const w = window as unknown as {
+    __AGENTMUX_MOCK_INVOKE__?: typeof invoke;
+    __TAURI__?: { core?: { invoke?: typeof invoke } };
+  };
+  if (w.__AGENTMUX_MOCK_INVOKE__) {
+    return w.__AGENTMUX_MOCK_INVOKE__<T>(cmd, args);
+  }
+  if (inTauri()) {
+    const globalInvoke = w.__TAURI__?.core?.invoke;
+    return (globalInvoke ?? invoke)<T>(cmd, args);
+  }
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (webBearerToken) {
+    headers["Authorization"] = `Bearer ${webBearerToken}`;
+  }
+  const res = await fetch("/api/rpc", {
+    method: "POST",
+    credentials: "include",
+    headers,
+    body: JSON.stringify({ cmd, args: args ?? {} }),
+  });
+  if (res.status === 401) {
+    authListeners.forEach((cb) => cb());
+    throw new Error("Owner authentication required");
+  }
+  const body = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    result?: T;
+    error?: string;
+  };
+  if (!res.ok || body.ok === false) {
+    throw new Error(body.error || `RPC ${cmd} failed (${res.status})`);
+  }
+  return body.result as T;
+};
+
+/** Invoke a core RPC command through the unified dispatcher (`rpc_invoke` in Tauri, `/api/rpc` in Web). */
+export const callRpc = <T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> => {
+  if (inTauri()) {
+    return call<T>("rpc_invoke", { cmd, args: args ?? {} });
+  }
+  return call<T>(cmd, args);
 };
 
 export interface UsageWindow {
@@ -1162,6 +1324,8 @@ export const api = {
     }),
   threadDiff: (session: string) =>
     call<ThreadDiff>("get_thread_diff", { session }),
+  threadFileContents: (session: string, repo: string, path: string) =>
+    call<FileDiffPair>("get_thread_file_contents", { session, repo, path }),
   approveThread: (
     thread: string,
     action: "approve" | "revise" | "reject",
@@ -1196,6 +1360,22 @@ export const api = {
     }),
   reviewAll: (session: string, repo: string, action: "accept" | "reject") =>
     call<ThreadDiff>("review_worktree_all", { session, repo, action }),
+  commitRepo: (
+    session: string,
+    repo: string,
+    message: string,
+    files?: string[],
+  ) =>
+    call<ThreadDiff>("commit_thread_repo", {
+      session,
+      repo,
+      message,
+      files: files ?? null,
+    }),
+  pushRepo: (session: string, repo: string) =>
+    call<ThreadDiff>("push_thread_repo", { session, repo }),
+  rewindSnapshot: (session: string, snapshotId: string) =>
+    call<ThreadDiff>("rewind_thread_snapshot", { session, snapshotId }),
   handoffBrief: (session: string, targetAgent?: string) =>
     call<string>("get_handoff_brief", {
       session,
@@ -1229,10 +1409,151 @@ export const api = {
       actionTicketId: actionTicketId ?? null,
       resultNote: resultNote ?? null,
     }),
+  listBots: () => call<BotConfig[]>("list_bots"),
+  getBot: (id: string) => call<BotConfig | null>("get_bot", { id }),
+  createBot: (payload: Record<string, unknown>) =>
+    call<BotConfig>("create_bot", { payload }),
+  updateBot: (id: string, patch: Record<string, unknown>) =>
+    call<BotConfig>("update_bot", { id, patch }),
+  deleteBot: (id: string) => call<boolean>("delete_bot", { id }),
+  duplicateBot: (id: string, name?: string) =>
+    call<BotConfig>("duplicate_bot", { id, name: name ?? null }),
+  getBotFiles: (id: string) => call<BotFiles>("get_bot_files", { id }),
+  saveBotFiles: (
+    id: string,
+    files: { soulMd?: string; rulesMd?: string; memoryMd?: string },
+  ) =>
+    call<BotFiles>("save_bot_files", {
+      id,
+      soulMd: files.soulMd ?? null,
+      rulesMd: files.rulesMd ?? null,
+      memoryMd: files.memoryMd ?? null,
+    }),
+  compressBotMemory: (id: string) =>
+    call<{
+      botId: string;
+      compressed: boolean;
+      usedModel: string | null;
+      memoryMd: string;
+      chars: number;
+      limit: number;
+    }>("compress_bot_memory", { id }),
+  webAuthStatus: async (): Promise<{
+    authenticated: boolean;
+    webEnabled: boolean;
+    hasWebBundle: boolean;
+  }> => {
+    const res = await fetch("/api/auth/me", { credentials: "include" });
+    if (!res.ok) return { authenticated: false, webEnabled: false, hasWebBundle: false };
+    return res.json();
+  },
+  webLogin: async (token: string): Promise<void> => {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: token.trim() }),
+    });
+    if (!res.ok) {
+      const b = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(b.error || "Invalid access token");
+    }
+    setWebBearerToken(token.trim());
+  },
+  webLogout: async (): Promise<void> => {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "include",
+    });
+    setWebBearerToken(null);
+  },
+  ownerTokenStatus: () =>
+    callRpc<{
+      configured: boolean;
+      hint: string;
+      webEnabled: boolean;
+      hasWebBundle: boolean;
+    }>("owner_token_status"),
+  rotateOwnerToken: () =>
+    callRpc<{ token: string }>("rotate_owner_token"),
+  listRoutines: (botId?: string) =>
+    callRpc<Routine[]>("list_routines", { botId: botId ?? null }),
+  createRoutine: (payload: Record<string, unknown>) =>
+    callRpc<Routine>("create_routine", { payload }),
+  updateRoutine: (id: string, patch: Record<string, unknown>) =>
+    callRpc<Routine>("update_routine", { id, patch }),
+  deleteRoutine: (id: string) =>
+    callRpc<boolean>("delete_routine", { id }),
+  triggerRoutine: (id: string, payloadSummary?: string) =>
+    callRpc<{
+      status: string;
+      runId?: string;
+      ticketId?: string;
+      occurrenceId?: string;
+    }>("trigger_routine", {
+      id,
+      payloadSummary: payloadSummary ?? null,
+    }),
+  listRoutineRuns: (routineId?: string, limit = 25) =>
+    callRpc<RoutineRun[]>("list_routine_runs", {
+      routineId: routineId ?? null,
+      limit,
+    }),
+  sysMonitor: () => callRpc<SysMonitorSnapshot>("get_sys_monitor"),
+  listBrowserProfiles: () =>
+    callRpc<BrowserProfile[]>("list_browser_profiles"),
+  createBrowserProfile: (payload: Record<string, unknown>) =>
+    callRpc<BrowserProfile>("create_browser_profile", { payload }),
+  updateBrowserProfile: (id: string, patch: Record<string, unknown>) =>
+    callRpc<BrowserProfile>("update_browser_profile", { id, patch }),
+  deleteBrowserProfile: (id: string) =>
+    callRpc<boolean>("delete_browser_profile", { id }),
+  browserStatus: () => callRpc<BrowserStatus>("browser_status"),
+  browserFrame: (refresh = false) =>
+    callRpc<BrowserFrame>("browser_frame", { refresh }),
+  browserTakeOver: (viewerId = "owner") =>
+    callRpc<BrowserStatus>("browser_takeover", { viewerId }),
+  browserHandBack: (viewerId = "owner", forceEpoch?: number | null) =>
+    callRpc<BrowserStatus>("browser_handback", {
+      viewerId,
+      forceEpoch: forceEpoch ?? null,
+    }),
+  browserNavigate: (profileId: string, url: string) =>
+    callRpc<{ url: string; title?: string; captured: boolean }>(
+      "browser_navigate",
+      { profileId, url },
+    ),
+  browserInput: (args: {
+    kind: "click" | "type" | "key" | "scroll";
+    x?: number;
+    y?: number;
+    text?: string;
+    key?: string;
+  }) => callRpc<BrowserFrame>("browser_input", args),
+  browserClose: () => callRpc<BrowserStatus>("browser_close"),
 };
 
-export const onMuxEvent = (cb: (e: MuxEvent) => void) =>
-  listen<MuxEvent>("mux://event", (ev) => cb(ev.payload));
+export const onMuxEvent = async (
+  cb: (e: MuxEvent) => void,
+): Promise<() => void> => {
+  if (inTauri()) {
+    return listen<MuxEvent>("mux://event", (ev) => cb(ev.payload));
+  }
+  const es = new EventSource("/api/events", { withCredentials: true });
+  const handler = (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(ev.data) as MuxEvent;
+      cb(parsed);
+    } catch {
+      // Ignore malformed keepalive frames
+    }
+  };
+  es.addEventListener("mux", handler as EventListener);
+  return () => {
+    es.removeEventListener("mux", handler as EventListener);
+    es.close();
+  };
+};
 
 export function ago(iso: string | null | undefined): string {
   if (!iso) return "never";
@@ -1249,6 +1570,156 @@ export function clock(iso: string): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+export interface Routine {
+  id: string;
+  name: string;
+  botId: string;
+  roomId: string;
+  sessionTopic: string;
+  triggerKind: "cron" | "webhook" | "event" | string;
+  cronExpr: string;
+  webhookSecret?: string | null;
+  eventFilter: Record<string, unknown>;
+  promptTemplate: string;
+  enabled: boolean;
+  maxChainHops: number;
+  lastRunAt?: string | null;
+  nextRunAt?: string | null;
+  lastStatus?: string | null;
+  lastTicketId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoutineRun {
+  id: string;
+  routineId: string;
+  occurrenceId: string;
+  triggerSource: string;
+  sessionId?: string | null;
+  ticketId?: string | null;
+  chainHop: number;
+  status: string;
+  payloadSummary?: string | null;
+  error?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+
+export interface SysMonitorSnapshot {
+  os: string;
+  cpuCores: number;
+  cpuUsagePct: number;
+  loadAvg: [number, number, number];
+  ramTotalMb: number;
+  ramUsedMb: number;
+  ramFreeMb: number;
+  swapTotalMb: number;
+  swapUsedMb: number;
+  daemonRssMb: number;
+  browserRssMb: number;
+  workerRssMb: number;
+  diskTotalGb: number;
+  diskUsedGb: number;
+  diskFreeGb: number;
+  vaultSizeMb: number;
+  netRxBytes: number;
+  netTxBytes: number;
+  netRxKbps: number;
+  netTxKbps: number;
+  activeApiWorkers: number;
+  maxApiWorkers: number;
+  activeHeavyWorkers: number;
+  maxHeavyWorkers: number;
+  browserState: string;
+}
+
+export interface BrowserProfile {
+  id: string;
+  name: string;
+  slug: string;
+  mode: "cdp" | "stealth" | string;
+  allowedBots: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BrowserStatus {
+  running: boolean;
+  profileId?: string | null;
+  profileName?: string | null;
+  mode: string;
+  controller: "none" | "bot" | "human";
+  controllerId?: string | null;
+  epoch: number;
+  currentUrl: string;
+  title: string;
+  hasFrame: boolean;
+  frameUpdatedAt?: string | null;
+  chromeAvailable: boolean;
+  ffmpegAvailable: boolean;
+  xvfbAvailable: boolean;
+}
+
+export interface BrowserFrame {
+  frameB64: string | null;
+  updatedAt?: string | null;
+  currentUrl: string;
+  title: string;
+  epoch: number;
+  controller: "none" | "bot" | "human";
+}
+
+export interface RemainingQuota {
+  /** Tightest remaining quota across all bounded windows (0..100). */
+  remainingPct: number;
+  /** Smooth continuous color from green (100%) -> amber (50%) -> red (0%). */
+  color: string;
+  /** Human-readable tooltip breakdown of all windows. */
+  summary: string;
+}
+
+/**
+ * Unified remaining-quota ring calculator across single or multiple provider windows.
+ * Uses the tightest (minimum) remaining % across all bounded windows so multi-bar
+ * providers (e.g. 5h session + 7d weekly) accurately reflect remaining headroom.
+ */
+export function remainingQuotaFor(
+  u?: ProviderUsage | null,
+): RemainingQuota | null {
+  if (!u || !u.windows || u.windows.length === 0) return null;
+  const parsed: { label: string; rem: number }[] = [];
+  for (const w of u.windows) {
+    let usedPct: number | null = null;
+    if (w.usedPercent != null && Number.isFinite(w.usedPercent)) {
+      usedPct = Math.max(0, Math.min(100, w.usedPercent));
+    } else if (
+      w.usedAmount != null &&
+      w.limitAmount != null &&
+      w.limitAmount > 0
+    ) {
+      usedPct = Math.max(
+        0,
+        Math.min(100, (w.usedAmount / w.limitAmount) * 100),
+      );
+    }
+    if (usedPct != null) {
+      parsed.push({ label: w.label, rem: Math.round(100 - usedPct) });
+    }
+  }
+  if (parsed.length === 0) return null;
+
+  const remainingPct = Math.min(...parsed.map((x) => x.rem));
+  // Continuous HSL gradient: 100% -> hue 142 (emerald green), 50% -> hue 48 (amber), 0% -> hue 0 (red)
+  const hue =
+    remainingPct >= 50
+      ? Math.round(48 + ((remainingPct - 50) / 50) * (142 - 48))
+      : Math.round((remainingPct / 50) * 48);
+  const color = `hsl(${hue}, 84%, 52%)`;
+  const summary = parsed.map((x) => `${x.label}: ${x.rem}% left`).join(" · ");
+  return { remainingPct, color, summary };
 }
 
 /** Native folder picker; null if cancelled. */

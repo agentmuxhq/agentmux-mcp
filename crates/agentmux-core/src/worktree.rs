@@ -177,13 +177,49 @@ struct StatusEntry {
     old_path: Option<String>,
 }
 
+fn submodule_paths(wt: &Path) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if let Ok(raw) = git_out(wt, &["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]) {
+        for line in raw.lines() {
+            if let Some(p) = line.split_whitespace().nth(1) {
+                let t = p.trim().trim_end_matches('/').to_string();
+                if !t.is_empty() {
+                    set.insert(t);
+                }
+            }
+        }
+    }
+    if let Ok(raw) = git_out(wt, &["ls-files", "--stage"]) {
+        for line in raw.lines() {
+            if line.starts_with("160000 ") {
+                if let Some((_, p)) = line.split_once('\t') {
+                    let t = p.trim().trim_end_matches('/').to_string();
+                    if !t.is_empty() {
+                        set.insert(t);
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+fn is_submodule_entry(subs: &std::collections::HashSet<String>, rel: &str) -> bool {
+    if subs.is_empty() {
+        return false;
+    }
+    let trimmed = rel.trim_end_matches('/');
+    subs.contains(trimmed) || subs.iter().any(|s| trimmed.starts_with(&format!("{s}/")))
+}
+
 fn status_entries(wt: &Path, path_filter: Option<&str>) -> Result<Vec<StatusEntry>> {
-    let mut args = vec!["status", "--porcelain", "-z", "-uall"];
+    let mut args = vec!["status", "--porcelain", "--ignore-submodules=all", "-z", "-uall"];
     if let Some(pf) = path_filter {
         args.push("--");
         args.push(pf);
     }
     let out = git_bytes(wt, &args)?;
+    let subs = submodule_paths(wt);
     let mut it = out.split(|b| *b == 0).filter(|s| !s.is_empty());
     let mut res = vec![];
     while let Some(raw) = it.next() {
@@ -198,6 +234,17 @@ fn status_entries(wt: &Path, path_filter: Option<&str>) -> Result<Vec<StatusEntr
         } else {
             None
         };
+        if is_submodule_entry(&subs, &path) {
+            continue;
+        }
+        // Any nested git repo/worktree directory (`?? dir/` containing `.git`) is a submodule or
+        // nested repo tracked separately in `am_checkout`, never a single added file in the parent.
+        if xy == "??" && path.ends_with('/') {
+            let trimmed = path.trim_end_matches('/');
+            if wt.join(trimmed).join(".git").exists() {
+                continue;
+            }
+        }
         res.push(StatusEntry { xy, path, old_path });
     }
     Ok(res)
@@ -477,18 +524,20 @@ fn latest_check_for_session(v: &Vault, session_id: &str, wt: &Path) -> Option<Va
 fn checkouts_for_session(v: &Vault, session_id: &str) -> Result<Vec<CheckoutRecord>> {
     let mut records = checkout::all_for_session(v, session_id)?;
     if let Some(app) = v.approval(session_id)? {
-        if let Some(wp) = app["worktreePath"].as_str().filter(|p| !p.is_empty()) {
-            let wp_buf = PathBuf::from(wp);
-            if wp_buf.is_dir() && !records.iter().any(|r| r.path == wp_buf) {
-                if let Ok(common) = git_out(&wp_buf, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-                    if let Some(repo) = Path::new(&common).parent() {
-                        let branch = git_out(&wp_buf, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
-                        records.push(CheckoutRecord {
-                            repo: repo.to_path_buf(),
-                            path: wp_buf,
-                            branch,
-                            base_oid: None,
-                        });
+        if app["state"] == "approved_worktree" {
+            if let Some(wp) = app["worktreePath"].as_str().filter(|p| !p.is_empty()) {
+                let wp_buf = PathBuf::from(wp);
+                if wp_buf.is_dir() && !records.iter().any(|r| r.path == wp_buf) {
+                    if let Ok(common) = git_out(&wp_buf, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
+                        if let Some(repo) = Path::new(&common).parent() {
+                            let branch = git_out(&wp_buf, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+                            records.push(CheckoutRecord {
+                                repo: repo.to_path_buf(),
+                                path: wp_buf,
+                                branch,
+                                base_oid: None,
+                            });
+                        }
                     }
                 }
             }
@@ -549,17 +598,57 @@ fn status_code(xy: &str) -> &'static str {
     }
 }
 
-/// Inspect all pending worktree diffs across every repository touched by `session_id`.
+fn repo_git_meta(repo: &Path) -> (String, String, String, usize) {
+    if !repo.is_dir() {
+        return (String::new(), String::new(), String::new(), 0);
+    }
+    let branch = git_out(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let mut remote_name = if !branch.is_empty() && branch != "HEAD" {
+        git_out(repo, &["config", &format!("branch.{branch}.remote")]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if remote_name.is_empty() {
+        if let Ok(remotes) = git_out(repo, &["remote"]) {
+            let list: Vec<&str> = remotes.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+            if list.contains(&"origin") {
+                remote_name = "origin".to_string();
+            } else if let Some(first) = list.first() {
+                remote_name = (*first).to_string();
+            }
+        }
+    }
+    let remote_url = if !remote_name.is_empty() {
+        git_out(repo, &["remote", "get-url", &remote_name]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let ahead_count = if !remote_name.is_empty() && !branch.is_empty() && branch != "HEAD" {
+        git_out(repo, &["rev-list", "--count", &format!("{remote_name}/{branch}..HEAD")])
+            .or_else(|_| git_out(repo, &["rev-list", "--count", "@{u}..HEAD"]))
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (branch, remote_name, remote_url, ahead_count)
+}
+
+/// Inspect all pending diffs (both isolated `worktree` checkouts and `inplace` run snapshots)
+/// across every repository touched by `session_id`, along with user-approved & ahead-of-remote state.
 pub fn worktree_diff(v: &Vault, session_id: &str) -> Result<Value> {
     let checkouts = checkouts_for_session(v, session_id)?;
     let mut repos = vec![];
     let mut total_files = 0usize;
     let mut total_additions = 0usize;
     let mut total_deletions = 0usize;
+    let mut seen_worktrees: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let checkout_count = checkouts.len();
     for co in checkouts {
         let entries = status_entries(&co.path, None)?;
-        let raw_diff = git_bytes(&co.path, &["diff", "--no-color", "-U3", "HEAD"]).unwrap_or_default();
+        let raw_diff = git_bytes(&co.path, &["diff", "--no-color", "-U3", "--ignore-submodules=all", "HEAD"]).unwrap_or_default();
         let parsed = parse_unified_diff(&String::from_utf8_lossy(&raw_diff));
 
         let mut files_json = vec![];
@@ -584,20 +673,42 @@ pub fn worktree_diff(v: &Vault, session_id: &str) -> Result<Value> {
             };
             repo_adds += fdiff.additions;
             repo_dels += fdiff.deletions;
-            files_json.push(diff_file_to_json(st, fdiff));
+            let mut fobj = diff_file_to_json(st, fdiff);
+            fobj["reviewStatus"] = json!("pending");
+            files_json.push(fobj);
         }
 
         total_files += files_json.len();
         total_additions += repo_adds;
         total_deletions += repo_dels;
 
+        let repo_s = co.repo.to_string_lossy().to_string();
+        let approved_files = crate::snapshot::approved_files_for_repo(v, session_id, &repo_s).unwrap_or_default();
+        let (main_branch, remote_name, remote_url, ahead_count) = repo_git_meta(&co.repo);
         let lease = checkout::active_lease(v, &co.path).ok().flatten();
+        if checkout_count > 1
+            && files_json.is_empty()
+            && approved_files.is_empty()
+            && ahead_count == 0
+            && lease.is_none()
+        {
+            continue;
+        }
         let check = latest_check_for_session(v, session_id, &co.path);
+        let wt_key = co.path.to_string_lossy().to_string();
+        seen_worktrees.insert(wt_key.clone());
+
         repos.push(json!({
-            "repo": co.repo.to_string_lossy(),
+            "repo": repo_s,
             "repoName": co.repo.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-            "worktree": co.path.to_string_lossy(),
+            "worktree": wt_key,
+            "mode": "worktree",
             "branch": co.branch,
+            "mainBranch": main_branch,
+            "remoteName": remote_name,
+            "remoteUrl": remote_url,
+            "aheadCount": ahead_count,
+            "approvedFiles": approved_files,
             "baseOid": co.base_oid,
             "activeLease": lease,
             "latestCheck": check,
@@ -607,9 +718,127 @@ pub fn worktree_diff(v: &Vault, session_id: &str) -> Result<Value> {
         }));
     }
 
+    // Include active `inplace` run snapshots (group latest per repo)
+    let bundles = crate::snapshot::inplace_bundles_for_session(v, session_id).unwrap_or_default();
+    let mut seen_inplace_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for b in bundles {
+        let repo_s = b.repo.to_string_lossy().to_string();
+        if !seen_inplace_repos.insert(repo_s.clone()) {
+            continue;
+        }
+        let mut files_json = vec![];
+        let mut repo_adds = 0usize;
+        let mut repo_dels = 0usize;
+        for f in &b.files {
+            let raw = crate::snapshot::diff_bytes_for_snapshot_file(&b.repo, b.pre_head_oid.as_deref(), f)
+                .unwrap_or_default();
+            let parsed = parse_unified_diff(&String::from_utf8_lossy(&raw));
+            let fdiff = if let Some(found) = parsed.into_iter().find(|p| p.path == f.rel_path) {
+                found
+            } else if f.status == "A" && !f.pre_existed {
+                untracked_file_diff(&b.repo, &f.rel_path)
+            } else {
+                ParsedFileDiff {
+                    path: f.rel_path.clone(),
+                    old_path: None,
+                    binary: false,
+                    additions: 0,
+                    deletions: 0,
+                    hunks: vec![],
+                }
+            };
+            repo_adds += fdiff.additions;
+            repo_dels += fdiff.deletions;
+            if f.review_status == "pending" {
+                total_files += 1;
+            }
+            let mut fobj = diff_file_to_json(&f.status, fdiff);
+            fobj["reviewStatus"] = json!(f.review_status);
+            files_json.push(fobj);
+        }
+        total_additions += repo_adds;
+        total_deletions += repo_dels;
+
+        let approved_files = crate::snapshot::approved_files_for_repo(v, session_id, &repo_s).unwrap_or_default();
+        let (main_branch, remote_name, remote_url, ahead_count) = repo_git_meta(&b.repo);
+        let wt_key = format!("inplace:{repo_s}");
+        seen_worktrees.insert(wt_key.clone());
+        repos.push(json!({
+            "repo": repo_s,
+            "repoName": b.repo.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            "worktree": wt_key,
+            "mode": "inplace",
+            "snapshotId": b.snapshot_id,
+            "branch": b.branch,
+            "mainBranch": main_branch,
+            "remoteName": remote_name,
+            "remoteUrl": remote_url,
+            "aheadCount": ahead_count,
+            "approvedFiles": approved_files,
+            "baseOid": b.pre_head_oid,
+            "activeLease": Value::Null,
+            "latestCheck": Value::Null,
+            "additions": repo_adds,
+            "deletions": repo_dels,
+            "files": files_json,
+        }));
+    }
+
+    // Also include any repo that has approved unstaged files OR local commits ahead of remote (waiting for push)
+    let mut candidate_repos: Vec<String> = vec![];
+    {
+        let c = v.conn();
+        if let Ok(mut st) = c.prepare(
+            "SELECT DISTINCT repo FROM am_repo_approved WHERE session_id = ?1
+             UNION
+             SELECT DISTINCT r.repo FROM am_run_snapshot_repo r
+             JOIN am_run_snapshot s ON s.id = r.snapshot_id
+             WHERE s.session_id = ?1 AND s.mode = 'inplace' AND s.status IN ('active', 'committed')",
+        ) {
+            if let Ok(rows) = st.query_map(rusqlite::params![session_id], |r| r.get::<_, String>(0)) {
+                for r in rows.flatten() {
+                    candidate_repos.push(r);
+                }
+            }
+        }
+    }
+    for repo_s in candidate_repos {
+        let already_in = repos.iter().any(|r| r["repo"].as_str() == Some(&repo_s));
+        if already_in {
+            continue;
+        }
+        let approved_files = crate::snapshot::approved_files_for_repo(v, session_id, &repo_s).unwrap_or_default();
+        let repo_p = PathBuf::from(&repo_s);
+        let (main_branch, remote_name, remote_url, ahead_count) = repo_git_meta(&repo_p);
+        if approved_files.is_empty() && ahead_count == 0 {
+            continue;
+        }
+        repos.push(json!({
+            "repo": repo_s,
+            "repoName": repo_p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            "worktree": format!("inplace:{repo_s}"),
+            "mode": "inplace",
+            "branch": main_branch,
+            "mainBranch": main_branch,
+            "remoteName": remote_name,
+            "remoteUrl": remote_url,
+            "aheadCount": ahead_count,
+            "approvedFiles": approved_files,
+            "baseOid": Value::Null,
+            "activeLease": Value::Null,
+            "latestCheck": Value::Null,
+            "additions": 0,
+            "deletions": 0,
+            "files": [],
+        }));
+    }
+
+    let snapshots = crate::snapshot::active_snapshots_for_session(v, session_id).unwrap_or_default();
+
     Ok(json!({
         "sessionId": session_id,
         "repos": repos,
+        "snapshots": snapshots,
         "totalFiles": total_files,
         "totalAdditions": total_additions,
         "totalDeletions": total_deletions,
@@ -682,6 +911,16 @@ pub fn review_file(v: &Vault, session_id: &str, repo: &str, rel_path: &str, acti
         bail!("action must be 'accept' or 'reject'");
     }
     let rel = ensure_safe_rel_path(rel_path)?;
+    if crate::snapshot::review_inplace_file(v, session_id, repo, rel, action)? {
+        let rp = Path::new(repo);
+        let msg = if action == "accept" {
+            format!("User approved in-place changes to {rel} (ready to commit)")
+        } else {
+            format!("User rejected in-place changes to {rel}; restored pre-run state")
+        };
+        record_review_fact(v, session_id, rp, &msg);
+        return worktree_diff(v, session_id);
+    }
     let co = require_repo_checkout(v, session_id, repo)?;
     let entries = status_entries(&co.path, Some(rel))?;
     let entry = entries
@@ -716,6 +955,7 @@ pub fn review_file(v: &Vault, session_id: &str, repo: &str, rel_path: &str, acti
         add_args.push(rel);
         git_out(&co.path, &add_args)?;
         wt_commit(&co.path, &format!("AgentMux review: accepted {rel}"))?;
+        let _ = crate::snapshot::record_approved_file(v, session_id, &co.repo.to_string_lossy(), rel);
         record_review_fact(v, session_id, &co.path, &format!("User accepted changes to {rel} into main checkout (unstaged)"));
     } else {
         if entry.xy == "??" {
@@ -754,6 +994,33 @@ pub fn review_hunk(v: &Vault, session_id: &str, repo: &str, rel_path: &str, hunk
         bail!("action must be 'accept' or 'reject'");
     }
     let rel = ensure_safe_rel_path(rel_path)?;
+    // If this repo is backed by an active in-place snapshot, diff via snapshot & apply/revert directly
+    let bundles = crate::snapshot::inplace_bundles_for_session(v, session_id).unwrap_or_default();
+    let canon_repo = std::fs::canonicalize(repo).unwrap_or_else(|_| PathBuf::from(repo));
+    if let Some(bundle) = bundles.into_iter().find(|b| {
+        (b.repo == canon_repo || b.repo.to_string_lossy() == repo) && b.files.iter().any(|f| f.rel_path == rel)
+    }) {
+        let f = bundle.files.iter().find(|f| f.rel_path == rel).unwrap();
+        let raw = crate::snapshot::diff_bytes_for_snapshot_file(&bundle.repo, bundle.pre_head_oid.as_deref(), f)?;
+        let parsed = parse_unified_diff(&String::from_utf8_lossy(&raw));
+        let file_diff = parsed.into_iter().find(|p| p.path == rel);
+        if file_diff.as_ref().is_none_or(|fd| fd.binary || fd.hunks.is_empty()) {
+            return review_file(v, session_id, repo, rel, action);
+        }
+        let fd = file_diff.unwrap();
+        let hunk = fd
+            .hunks
+            .get(hunk_index)
+            .ok_or_else(|| anyhow!("hunk index {hunk_index} out of bounds for '{rel}' ({} hunks)", fd.hunks.len()))?;
+        crate::snapshot::review_inplace_hunk(v, session_id, repo, rel, &hunk.raw_patch, action)?;
+        let msg = if action == "accept" {
+            format!("User approved hunk #{} of {rel}", hunk_index + 1)
+        } else {
+            format!("User rejected hunk #{} of {rel}", hunk_index + 1)
+        };
+        record_review_fact(v, session_id, &bundle.repo, &msg);
+        return worktree_diff(v, session_id);
+    }
     let co = require_repo_checkout(v, session_id, repo)?;
     let entries = status_entries(&co.path, Some(rel))?;
     let entry = entries
@@ -792,6 +1059,7 @@ pub fn review_hunk(v: &Vault, session_id: &str, repo: &str, rel_path: &str, hunk
         let _ = git_out(&co.path, &["reset", "--quiet"]);
         git_apply_stdin(&co.path, &["apply", "--cached"], patch)?;
         wt_commit(&co.path, &format!("AgentMux review: accepted hunk #{} of {rel}", hunk_index + 1))?;
+        let _ = crate::snapshot::record_approved_file(v, session_id, &co.repo.to_string_lossy(), rel);
         record_review_fact(
             v,
             session_id,
@@ -817,6 +1085,16 @@ pub fn review_hunk(v: &Vault, session_id: &str, repo: &str, rel_path: &str, hunk
 pub fn review_all(v: &Vault, session_id: &str, repo: &str, action: &str) -> Result<Value> {
     if !matches!(action, "accept" | "reject") {
         bail!("action must be 'accept' or 'reject'");
+    }
+    if crate::snapshot::review_inplace_all(v, session_id, repo, action)? {
+        let rp = Path::new(repo);
+        let msg = if action == "accept" {
+            "User approved all in-place changes (ready to commit)".to_string()
+        } else {
+            "User rejected all in-place changes; restored pre-run state".to_string()
+        };
+        record_review_fact(v, session_id, rp, &msg);
+        return worktree_diff(v, session_id);
     }
     let co = require_repo_checkout(v, session_id, repo)?;
     let entries = status_entries(&co.path, None)?;
@@ -850,6 +1128,9 @@ pub fn review_all(v: &Vault, session_id: &str, repo: &str, action: &str) -> Resu
         }
         git_out(&co.path, &["add", "-A"])?;
         wt_commit(&co.path, &format!("AgentMux review: accepted all ({count} files)"))?;
+        for e in &entries {
+            let _ = crate::snapshot::record_approved_file(v, session_id, &co.repo.to_string_lossy(), &e.path);
+        }
         record_review_fact(
             v,
             session_id,
@@ -960,3 +1241,198 @@ pub fn prune_worktree(v: &Vault, worktree_path: &str, force: bool) -> Result<()>
     )?;
     Ok(())
 }
+
+fn verify_session_repo(v: &Vault, session_id: &str, repo: &str) -> Result<PathBuf> {
+    let canon = std::fs::canonicalize(repo).unwrap_or_else(|_| PathBuf::from(repo));
+    let repo_s = canon.to_string_lossy().to_string();
+    if !canon.is_dir() {
+        bail!("repository path does not exist: {repo}");
+    }
+    let known: bool = {
+        let c = v.conn();
+        c.query_row(
+            "SELECT 1 FROM (
+               SELECT repo FROM am_checkout WHERE session_id = ?1
+               UNION
+               SELECT r.repo FROM am_run_snapshot_repo r
+               JOIN am_run_snapshot s ON s.id = r.snapshot_id
+               WHERE s.session_id = ?1
+               UNION
+               SELECT repo FROM am_repo_approved WHERE session_id = ?1
+             ) WHERE repo = ?2 OR repo = ?3 LIMIT 1",
+            rusqlite::params![session_id, repo_s, repo],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    };
+    if !known {
+        // Also allow the room's direct workspace root if in-place without prior snapshot
+        let room_ok = v
+            .session_room(session_id)?
+            .and_then(|rid| v.room(&rid).ok().flatten())
+            .and_then(|r| r["workspacePath"].as_str().map(PathBuf::from))
+            .is_some_and(|ws| {
+                let ws_c = std::fs::canonicalize(&ws).unwrap_or(ws);
+                ws_c == canon || canon.starts_with(&ws_c)
+            });
+        if !room_ok {
+            bail!("repository '{repo}' is not attached to thread {session_id}");
+        }
+    }
+    Ok(canon)
+}
+
+/// User-only: stage and commit approved files in `repo`. Never exposed as an MCP tool.
+pub fn commit_repo(
+    v: &Vault,
+    session_id: &str,
+    repo: &str,
+    message: &str,
+    files: Option<Vec<String>>,
+) -> Result<Value> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        bail!("commit message cannot be empty");
+    }
+    let repo_path = verify_session_repo(v, session_id, repo)?;
+    let repo_s = repo_path.to_string_lossy().to_string();
+    let approved = match files.filter(|f| !f.is_empty()) {
+        Some(list) => list,
+        None => crate::snapshot::approved_files_for_repo(v, session_id, &repo_s)?,
+    };
+    if approved.is_empty() {
+        bail!("no approved files to commit in '{repo_s}' — approve at least one file first");
+    }
+    for rel in &approved {
+        ensure_safe_rel_path(rel)?;
+    }
+
+    let mut add_args: Vec<&str> = vec!["add", "-A", "--"];
+    for rel in &approved {
+        add_args.push(rel.as_str());
+    }
+    git_out(&repo_path, &add_args)?;
+
+    // Check that something is actually staged before committing
+    let diff_cached = Command::new("git")
+        .arg("-C")
+        .arg(&repo_path)
+        .args(["diff", "--cached", "--quiet"])
+        .status()?;
+    if diff_cached.success() {
+        // Nothing staged (already committed or no delta); still clear approved marker
+        let _ = crate::snapshot::mark_snapshot_committed(v, session_id, &repo_s, &approved);
+        return worktree_diff(v, session_id);
+    }
+
+    git_out(&repo_path, &["commit", "-m", msg])?;
+    let head = git_out(&repo_path, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    let _ = crate::snapshot::mark_snapshot_committed(v, session_id, &repo_s, &approved);
+    let repo_name = repo_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    record_review_fact(
+        v,
+        session_id,
+        &repo_path,
+        &format!("User committed {} file(s) in {repo_name} ({head}): {msg}", approved.len()),
+    );
+    worktree_diff(v, session_id)
+}
+
+/// User-only: explicitly push local commits in `repo` to its configured remote branch.
+/// Never exposed as an MCP tool.
+pub fn push_repo(v: &Vault, session_id: &str, repo: &str) -> Result<Value> {
+    let repo_path = verify_session_repo(v, session_id, repo)?;
+    let (branch, remote_name, remote_url, ahead_count) = repo_git_meta(&repo_path);
+    if remote_name.is_empty() {
+        bail!("no git remote configured for {}", repo_path.display());
+    }
+    if branch.is_empty() || branch == "HEAD" {
+        bail!("repository {} is in detached HEAD state; checkout a branch before pushing", repo_path.display());
+    }
+    if ahead_count == 0 {
+        bail!("nothing ahead of {remote_name}/{branch} to push");
+    }
+    let refspec = format!("HEAD:{branch}");
+    git_out(&repo_path, &["push", &remote_name, &refspec])?;
+    if let Ok(Some(room)) = v.session_room(session_id) {
+        let head = git_out(&repo_path, &["rev-parse", "--short", "HEAD"]).ok();
+        let repo_name = repo_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let _ = v.record_thread_fact(
+            session_id,
+            &room,
+            "result",
+            &format!("User pushed {repo_name} ({branch} → {remote_name}, {remote_url})"),
+            head.as_deref(),
+        );
+    }
+    worktree_diff(v, session_id)
+}
+
+/// User-only: rewind all changes from `snapshot_id` back to its pre-run state.
+pub fn rewind_snapshot(v: &Vault, session_id: &str, snapshot_id: &str) -> Result<Value> {
+    let _ = crate::snapshot::rewind_snapshot(v, session_id, snapshot_id)?;
+    worktree_diff(v, session_id)
+}
+
+/// Read full `(beforeText, afterText)` for a changed file in either an `inplace` snapshot or
+/// a `worktree` checkout so the UI can render a side-by-side two-column split diff editor.
+pub fn read_file_pair(v: &Vault, session_id: &str, repo: &str, rel_path: &str) -> Result<Value> {
+    let rel = ensure_safe_rel_path(rel_path)?;
+    const MAX_EDITOR_BYTES: usize = 2 * 1024 * 1024;
+    let to_pair_json = |before: Vec<u8>, after: Vec<u8>| -> Value {
+        let too_big = before.len() > MAX_EDITOR_BYTES || after.len() > MAX_EDITOR_BYTES;
+        let has_nul = before.contains(&0) || after.contains(&0);
+        if too_big || has_nul {
+            return json!({
+                "path": rel,
+                "binary": true,
+                "beforeText": "",
+                "afterText": "",
+            });
+        }
+        match (String::from_utf8(before), String::from_utf8(after)) {
+            (Ok(b), Ok(a)) => json!({
+                "path": rel,
+                "binary": false,
+                "beforeText": b,
+                "afterText": a,
+            }),
+            _ => json!({
+                "path": rel,
+                "binary": true,
+                "beforeText": "",
+                "afterText": "",
+            }),
+        }
+    };
+
+    if let Some((before, after)) = crate::snapshot::read_snapshot_file_pair(v, session_id, repo, rel)? {
+        return Ok(to_pair_json(before, after));
+    }
+
+    let records = checkouts_for_session(v, session_id)?;
+    let target = Path::new(repo);
+    let co = records
+        .into_iter()
+        .find(|r| r.repo == target || r.repo.to_string_lossy() == repo || r.path == target)
+        .ok_or_else(|| anyhow!("no active worktree or snapshot found for repo '{repo}' in thread {session_id}"))?;
+
+    let entries = status_entries(&co.path, Some(rel))?;
+    let entry = entries.into_iter().find(|e| e.path == rel);
+    let old_rel = entry.as_ref().and_then(|e| e.old_path.as_deref()).unwrap_or(rel);
+    let is_untracked = entry.as_ref().is_some_and(|e| e.xy == "??");
+
+    let before = if is_untracked {
+        vec![]
+    } else {
+        git_bytes(&co.path, &["show", &format!("HEAD:{old_rel}")]).unwrap_or_default()
+    };
+    let full = co.path.join(rel);
+    let after = if full.is_file() {
+        std::fs::read(&full).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    Ok(to_pair_json(before, after))
+}
+

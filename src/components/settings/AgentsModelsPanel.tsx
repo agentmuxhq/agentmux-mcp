@@ -285,6 +285,9 @@ export default function AgentsModelsPanel({
   return (
     <div className="space-y-4 text-xs">
       <div className="rounded-lg border border-white/10 bg-white/[0.03] p-3 text-[11.5px] leading-relaxed text-zinc-400">
+        Manage underlying <b className="text-zinc-200">Provider Connections</b>,{" "}
+        <b className="text-zinc-200">Credentials</b>, and{" "}
+        <b className="text-zinc-200">Model Catalogs</b> shared by your Bots.
         Configure each provider family&apos;s{" "}
         <b className="text-zinc-200">Connection Method</b> (Shared CLI, Isolated
         CLI Home, OAuth 2.0 PKCE, or Webhook),{" "}

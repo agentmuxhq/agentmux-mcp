@@ -1,6 +1,6 @@
 [package]
 name = "agentmux-cli"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2024"
 
 [dependencies]
@@ -14,4 +14,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [[bin]]
 name = "agentmux"
+path = "src/main.rs"
+
+[[bin]]
+name = "meshbot"
 path = "src/main.rs"

@@ -171,5 +171,199 @@ describe("AgentMux Plan Mode & Plans Tab E2E", () => {
     await browser.waitUntil(async () => await implementBtn.isEnabled(), {
       timeout: 10000,
     });
+
+    // 3. Verify Changes tab renders in-place snapshot diffs, Rewind Run, and explicit Commit -> Push Gate
+    const mockRepoPath = "/tmp/agentmux-e2e-repo";
+    const baseSnap = (status: string, fileCount: number) => ({
+      id: "snap-e2e-1",
+      ticketId: "T-e2e-1",
+      planId: created.id,
+      agent: "gemini",
+      mode: "inplace",
+      status,
+      createdAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      fileCount,
+    });
+    const diffState = {
+      sessionId: targetSession,
+      initialDiff: {
+        sessionId: targetSession,
+        snapshots: [baseSnap("active", 1)],
+        repos: [
+          {
+            repo: mockRepoPath,
+            repoName: "e2e-cli",
+            worktree: `inplace:${mockRepoPath}`,
+            mode: "inplace",
+            snapshotId: "snap-e2e-1",
+            branch: "main",
+            mainBranch: "main",
+            remoteName: "origin",
+            remoteUrl: "git@github.com:apito-io/cli.git",
+            aheadCount: 0,
+            approvedFiles: ["README.md"],
+            baseOid: "abc123",
+            activeLease: null,
+            latestCheck: null,
+            additions: 1,
+            deletions: 1,
+            files: [
+              {
+                path: "README.md",
+                oldPath: null,
+                status: "M",
+                binary: false,
+                additions: 1,
+                deletions: 1,
+                reviewStatus: "accepted",
+                hunks: [
+                  {
+                    index: 0,
+                    header: "@@ -1,1 +1,1 @@",
+                    oldStart: 1,
+                    oldCount: 1,
+                    newStart: 1,
+                    newCount: 1,
+                    additions: 1,
+                    deletions: 1,
+                    lines: [
+                      { kind: "del", oldLine: 1, newLine: null, text: "Old text" },
+                      { kind: "add", oldLine: null, newLine: 1, text: "New text" },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        totalFiles: 0,
+        totalAdditions: 1,
+        totalDeletions: 1,
+      },
+      committedDiff: {
+        sessionId: targetSession,
+        snapshots: [baseSnap("committed", 0)],
+        repos: [
+          {
+            repo: mockRepoPath,
+            repoName: "e2e-cli",
+            worktree: `inplace:${mockRepoPath}`,
+            mode: "inplace",
+            snapshotId: "snap-e2e-1",
+            branch: "main",
+            mainBranch: "main",
+            remoteName: "origin",
+            remoteUrl: "git@github.com:apito-io/cli.git",
+            aheadCount: 1,
+            approvedFiles: [],
+            baseOid: "abc123",
+            activeLease: null,
+            latestCheck: null,
+            additions: 0,
+            deletions: 0,
+            files: [],
+          },
+        ],
+        totalFiles: 0,
+        totalAdditions: 0,
+        totalDeletions: 0,
+      },
+    };
+    const pushedDiff = {
+      sessionId: targetSession,
+      snapshots: [baseSnap("committed", 0)],
+      repos: [{ ...diffState.committedDiff.repos[0], aheadCount: 0 }],
+      totalFiles: 0,
+      totalAdditions: 0,
+      totalDeletions: 0,
+    };
+
+    await browser.tauri.execute(
+      (_tauri, payload: { initialDiff: unknown; committedDiff: unknown; pushedDiff: unknown }) => {
+        const w = window as unknown as {
+          __TAURI__: { core: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } };
+          __AGENTMUX_MOCK_INVOKE__?: (cmd: string, args?: unknown) => Promise<unknown>;
+          __e2eDiffStage?: string;
+        };
+        w.__e2eDiffStage = "initial";
+        w.__AGENTMUX_MOCK_INVOKE__ = async (cmd: string, args?: unknown) => {
+          if (cmd === "get_thread_diff") {
+            if (w.__e2eDiffStage === "committed") return payload.committedDiff;
+            if (w.__e2eDiffStage === "pushed") return payload.pushedDiff;
+            return payload.initialDiff;
+          }
+          if (cmd === "get_thread_file_contents") {
+            return {
+              path: "README.md",
+              binary: false,
+              beforeText: "line 1\nline 2\nOld text\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n",
+              afterText: "line 1\nline 2\nNew text\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n",
+            };
+          }
+          if (cmd === "commit_thread_repo") {
+            w.__e2eDiffStage = "committed";
+            return payload.committedDiff;
+          }
+          if (cmd === "push_thread_repo") {
+            w.__e2eDiffStage = "pushed";
+            return payload.pushedDiff;
+          }
+          return await w.__TAURI__.core.invoke(cmd, args);
+        };
+      },
+      {
+        initialDiff: diffState.initialDiff,
+        committedDiff: diffState.committedDiff,
+        pushedDiff,
+      },
+    );
+
+    const changesTab = await browser.$("[data-testid='tab-changes']");
+    await changesTab.waitForDisplayed({ timeout: 10000 });
+    await changesTab.click();
+
+    // Double-click file row to open full two-column Split Diff editor
+    const fileRow = await browser.$("[data-testid='changed-file-README.md']");
+    await fileRow.waitForDisplayed({ timeout: 10000 });
+    await browser.tauri.execute(() => {
+      const el = document.querySelector("[data-testid='changed-file-README.md']");
+      el?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+
+    const splitModal = await browser.$("[data-testid='split-diff-modal']");
+    await splitModal.waitForDisplayed({ timeout: 10000 });
+    expect(await splitModal.getText()).toContain("Before (Old)");
+    expect(await splitModal.getText()).toContain("Modified (New)");
+    expect(await splitModal.getText()).toContain("Old text");
+    expect(await splitModal.getText()).toContain("New text");
+
+    const closeSplit = await browser.$("[data-testid='split-diff-close-btn']");
+    await closeSplit.click();
+    await browser.waitUntil(async () => !(await splitModal.isExisting()), {
+      timeout: 5000,
+    });
+
+    const commitBtn = await browser.$("[data-testid='commit-approved-btn']");
+    await commitBtn.waitForDisplayed({ timeout: 10000 });
+    const commitInput = await browser.$("[data-testid='commit-msg-input']");
+    await commitInput.setValue("docs(readme): verified by user");
+    await commitBtn.click();
+
+    const pushBtn = await browser.$("[data-testid='push-repo-btn']");
+    await pushBtn.waitForDisplayed({ timeout: 10000 });
+    expect(await pushBtn.getText()).toContain("Push to origin/main (1 ahead)");
+    await pushBtn.click();
+
+    await browser.waitUntil(async () => !(await pushBtn.isExisting()), {
+      timeout: 5000,
+    });
+
+    await browser.tauri.execute(() => {
+      const w = window as unknown as {
+        __AGENTMUX_MOCK_INVOKE__?: unknown;
+      };
+      delete w.__AGENTMUX_MOCK_INVOKE__;
+    });
   });
 });

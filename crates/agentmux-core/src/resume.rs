@@ -241,7 +241,10 @@ pub fn spec(link: &Link, prompt: &str, allow_edits: bool, model: Option<&str>) -
                 a.extend(crate::providers::gemini::policy_args(allow_edits));
                 a.extend([s("-o"), s("json")]);
                 if let Some(model_id) = m {
-                    a.extend([s("-m"), s(model_id)]);
+                    let (base_m, _) = crate::providers::gemini::split_model_thinking(model_id);
+                    if !base_m.is_empty() {
+                        a.extend([s("-m"), s(base_m)]);
+                    }
                 }
                 a
             },
@@ -252,7 +255,13 @@ pub fn spec(link: &Link, prompt: &str, allow_edits: bool, model: Option<&str>) -
                 let mut a = vec![s("-p"), s(prompt), s("--resume"), link.native_id.clone(), s("--output-format"), s("json"),
                            s("--permission-mode"), s(if allow_edits { "acceptEdits" } else { "plan" })];
                 if let Some(model_id) = m {
-                    a.extend([s("--model"), s(model_id)]);
+                    let (base_m, eff) = crate::providers::gemini::split_model_thinking(model_id);
+                    if !base_m.is_empty() {
+                        a.extend([s("--model"), s(base_m)]);
+                    }
+                    if let Some(e) = eff {
+                        a.extend([s("--effort"), s(e)]);
+                    }
                 }
                 a
             },
@@ -269,11 +278,16 @@ pub fn spec(link: &Link, prompt: &str, allow_edits: bool, model: Option<&str>) -
                 if !link.cwd.trim().is_empty() {
                     a.extend([s("--workspace"), link.cwd.clone()]);
                 }
-                if !allow_edits {
+                if allow_edits {
+                    a.push(s("--force"));
+                } else {
                     a.push(s("--plan"));
                 }
                 if let Some(model_id) = m {
-                    a.extend([s("--model"), s(model_id)]);
+                    let resolved = crate::providers::cursor::resolve_cli_model(model_id);
+                    if !resolved.is_empty() {
+                        a.extend([s("--model"), resolved]);
+                    }
                 }
                 if !link.native_id.is_empty() {
                     a.push(s("--resume"));
@@ -507,6 +521,10 @@ pub fn prompt_with_delta(t: &Value, thread: &str, read_only: bool, delta: Option
         from = t["from"].as_str().unwrap_or(""),
         id = t["id"].as_str().unwrap_or(""),
         q = q,
-        ro = if read_only { "This run is read-only: don't edit files." } else { "" },
+        ro = if read_only {
+            "This run is read-only: don't edit files."
+        } else {
+            "NEVER run git commit or git push: leave all edits unstaged so the developer can review, approve, commit, and push from Changes."
+        },
     )
 }

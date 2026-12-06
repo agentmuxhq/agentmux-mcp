@@ -281,9 +281,90 @@ async fn mcp_plan_lifecycle_plan_mode_brief_and_execute_plan() {
         .await
         .unwrap();
     assert_eq!(inplace_res["approvalState"], "approved_inplace");
-    let inplace_t = v.ticket(inplace_res["ticket"].as_str().unwrap()).unwrap().unwrap();
+    let inplace_ticket = inplace_res["ticket"].as_str().unwrap().to_string();
+    let inplace_t = v.ticket(&inplace_ticket).unwrap().unwrap();
     assert_eq!(inplace_t["approved"], true);
     assert_eq!(inplace_t["readOnly"], false);
+
+    // In-place mode must NOT put the main checkout into am_approval.worktree_path or worktree_diff
+    let app_during_inplace = v.approval(&sess).unwrap().unwrap();
+    assert!(app_during_inplace["worktreePath"].is_null(), "inplace must not populate worktreePath: {app_during_inplace}");
+    // Even with an untracked file in the main repo, worktree_diff for inplace must not leak main checkout files
+    std::fs::write(ws.join("UNTRACKED_MAIN_ONLY.txt"), "noise\n").unwrap();
+    let diff_during_inplace = agentmux_core::worktree::worktree_diff(v, &sess).unwrap();
+    assert_eq!(diff_during_inplace["totalFiles"], 0, "inplace must not scan main repo untracked files: {diff_during_inplace}");
+
+    // When an async plan execution ticket finishes cleanly without the agent calling mux_update_plan,
+    // finish_with_result must settle the plan to completed and mark remaining pending todos completed.
+    core.finish_with_result(
+        &inplace_ticket,
+        "answered",
+        "All edits applied.\nAGENTMUX-RESULT {\"outcome\":\"fixed\",\"verification\":\"tested\",\"summary\":\"done\"}",
+        None,
+        &[],
+        Some(json!({"outcome": "fixed", "verification": "tested", "summary": "done"})),
+    )
+    .unwrap();
+    let settled_plan = v.get_plan(&plan_id).unwrap().unwrap();
+    assert_eq!(settled_plan["status"], "completed", "plan should auto-settle to completed: {settled_plan}");
+    assert!(
+        settled_plan["todos"].as_array().unwrap().iter().all(|td| td["status"] == "completed"),
+        "all pending todos should auto-complete on fixed finish: {settled_plan}"
+    );
+    let md_after_finish = std::fs::read_to_string(settled_plan["filePath"].as_str().unwrap()).unwrap();
+    assert!(md_after_finish.contains("status: completed"), "{md_after_finish}");
+
+    // Review-only execution finishing must return plan to ready without completing pending todos
+    let review_plan = v
+        .save_plan(
+            &sess,
+            "Review Only Plan",
+            "Verify review does not auto-complete todos",
+            "## Goal\nCheck review.",
+            Some("gemini"),
+            None,
+            None,
+            None,
+            &[],
+            &[plans::PlanTodo {
+                id: "rv-1".into(),
+                content: "Do edit".into(),
+                status: "pending".into(),
+            }],
+            &[],
+            "user",
+            None,
+        )
+        .unwrap();
+    let review_pid = review_plan["id"].as_str().unwrap().to_string();
+    let review_exec = core
+        .execute_plan_with_mode(&ctx("user", &ws), &review_pid, Some("gemini"), None, None, None, "review", 0)
+        .await
+        .unwrap();
+    let review_ticket = review_exec["ticket"].as_str().unwrap().to_string();
+    core.finish_with_result(&review_ticket, "answered", "Looks good.", None, &[], None).unwrap();
+    let review_after = v.get_plan(&review_pid).unwrap().unwrap();
+    assert_eq!(review_after["status"], "ready");
+    assert_eq!(review_after["todos"][0]["status"], "pending");
+
+    // Partial outcome returns plan to ready and leaves pending todos pending
+    let partial_exec = core
+        .execute_plan_with_mode(&ctx("user", &ws), &review_pid, Some("gemini"), None, None, None, "inplace", 0)
+        .await
+        .unwrap();
+    let partial_ticket = partial_exec["ticket"].as_str().unwrap().to_string();
+    core.finish_with_result(
+        &partial_ticket,
+        "answered",
+        "Partial work.\nAGENTMUX-RESULT {\"outcome\":\"partial\",\"verification\":\"reported\"}",
+        None,
+        &[],
+        Some(json!({"outcome": "partial", "verification": "reported"})),
+    )
+    .unwrap();
+    let partial_after = v.get_plan(&review_pid).unwrap().unwrap();
+    assert_eq!(partial_after["status"], "ready");
+    assert_eq!(partial_after["todos"][0]["status"], "pending");
 
     // 7. Superproject worktree populates initialized git submodules and aggregates diffs across them
     let super_repo = ws.parent().unwrap().join("super");

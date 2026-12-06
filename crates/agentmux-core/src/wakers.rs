@@ -2,8 +2,99 @@ use crate::config;
 use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+fn detect_heavy_limit() -> usize {
+    for var in ["MESHBOT_HEAVY_CONCURRENCY", "MESHBOT_CLI_CONCURRENCY"] {
+        if let Ok(v) = std::env::var(var) {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                return n.clamp(1, 16);
+            }
+        }
+    }
+    // Auto-scale from host RAM (<= 2.5 GB -> 1 heavy worker; >= 3.5 GB -> 3 heavy workers)
+    #[cfg(target_os = "linux")]
+    let mem_mb: f64 = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .map(|kb| kb / 1024.0)
+        .unwrap_or(4096.0);
+    #[cfg(not(target_os = "linux"))]
+    let mem_mb: f64 = 8192.0;
+
+    if mem_mb <= 2600.0 {
+        1
+    } else if mem_mb <= 5000.0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn detect_api_limit() -> usize {
+    std::env::var("MESHBOT_API_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 100))
+        .unwrap_or(25)
+}
+
+static HEAVY_LIMIT: OnceLock<usize> = OnceLock::new();
+static API_LIMIT: OnceLock<usize> = OnceLock::new();
+static HEAVY_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static API_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static ACTIVE_HEAVY: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_API: AtomicUsize = AtomicUsize::new(0);
+
+pub struct HeavyPermit(#[allow(dead_code)] OwnedSemaphorePermit);
+impl Drop for HeavyPermit {
+    fn drop(&mut self) {
+        ACTIVE_HEAVY.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub struct ApiPermit(#[allow(dead_code)] OwnedSemaphorePermit);
+impl Drop for ApiPermit {
+    fn drop(&mut self) {
+        ACTIVE_API.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub async fn acquire_heavy_permit() -> HeavyPermit {
+    let lim = *HEAVY_LIMIT.get_or_init(detect_heavy_limit);
+    let sem = HEAVY_SEM.get_or_init(|| Arc::new(Semaphore::new(lim))).clone();
+    let permit = sem.acquire_owned().await.expect("heavy semaphore open");
+    ACTIVE_HEAVY.fetch_add(1, Ordering::SeqCst);
+    HeavyPermit(permit)
+}
+
+pub async fn acquire_api_permit() -> ApiPermit {
+    let lim = *API_LIMIT.get_or_init(detect_api_limit);
+    let sem = API_SEM.get_or_init(|| Arc::new(Semaphore::new(lim))).clone();
+    let permit = sem.acquire_owned().await.expect("api semaphore open");
+    ACTIVE_API.fetch_add(1, Ordering::SeqCst);
+    ApiPermit(permit)
+}
+
+pub fn worker_slot_stats() -> (usize, usize, usize, usize) {
+    let max_api = *API_LIMIT.get_or_init(detect_api_limit);
+    let max_heavy = *HEAVY_LIMIT.get_or_init(detect_heavy_limit);
+    (
+        ACTIVE_API.load(Ordering::SeqCst),
+        max_api,
+        ACTIVE_HEAVY.load(Ordering::SeqCst),
+        max_heavy,
+    )
+}
 
 fn extra_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
@@ -147,6 +238,7 @@ pub async fn run_spec(
     extra_env: &[(String, String)],
     count: Option<(&crate::vault::Vault, &str)>,
 ) -> Result<String> {
+    let _heavy = acquire_heavy_permit().await;
     let bin = spec.bin;
     let mut cmd = base_command(&bin, workspace, extra_env);
     cmd.args(&spec.args);

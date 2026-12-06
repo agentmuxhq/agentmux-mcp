@@ -1,0 +1,38 @@
+#cloud-config
+# MeshBot Standalone VPS Cloud-Init (Ubuntu 24.04)
+# Runs 100% independent of any central SaaS control plane.
+package_update: true
+packages:
+  - curl
+  - git
+  - sqlite3
+  - ffmpeg
+  - xvfb
+  - xdotool
+  - zram-config
+  - docker.io
+
+runcmd:
+  # Configure 1.5 GB compressed zram swap for 2 GB Starter nodes (0 disk wear, fast swap)
+  - |
+    if [ ! -f /etc/systemd/zram-generator.conf ]; then
+      modprobe zram || true
+      echo "vm.swappiness=100" >> /etc/sysctl.conf
+      sysctl -p || true
+    fi
+  - systemctl enable --now docker
+  # Ensure MeshBot vault directory is secured (0700)
+  - mkdir -p /var/lib/meshbot
+  - chmod 700 /var/lib/meshbot
+  # Install cloudflared
+  - curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
+  # Start standalone MeshBot container with restart=always
+  # Inject MESHBOT_OWNER_TOKEN, MESHBOT_PUBLIC_HOST, and MESHBOT_CLI_CONCURRENCY (1 for 2GB Starter, 3 for 4GB Pro)
+  - |
+    docker run -d --name meshbot --restart unless-stopped \
+      -p 127.0.0.1:4317:4317 \
+      -v /var/lib/meshbot:/var/lib/meshbot \
+      -e MESHBOT_CLI_CONCURRENCY=${MESHBOT_CLI_CONCURRENCY:-1} \
+      -e MESHBOT_OWNER_TOKEN=${MESHBOT_OWNER_TOKEN:-} \
+      -e MESHBOT_PUBLIC_HOST=${MESHBOT_PUBLIC_HOST:-} \
+      ghcr.io/meshbot-dev/meshbot:latest

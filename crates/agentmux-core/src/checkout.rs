@@ -47,16 +47,93 @@ fn repo_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// The hooks every worker's git uses: commit and push are refused.
+/// The hooks every worker's git uses: commit and push are refused.
 fn guard_hooks() -> Result<PathBuf> {
     let dir = crate::config::home().join("hooks").join("worker");
     std::fs::create_dir_all(&dir)?;
     for hook in ["pre-commit", "pre-push", "pre-merge-commit"] {
         let p = dir.join(hook);
         std::fs::write(&p, "#!/bin/sh\necho \"AgentMux: agent runs don't commit or push; the developer reviews the worktree and commits.\" >&2\nexit 1\n")?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+        }
     }
     Ok(dir)
+}
+
+/// Environment variables that mechanically prevent any worker (in `worktree` OR `inplace` mode,
+/// including across submodules and even with `--no-verify`) from running `git commit` or `git push`.
+pub fn worker_git_env() -> Result<Vec<(String, String)>> {
+    let hooks = guard_hooks()?;
+    let wrapper_dir = crate::config::home().join("bin").join("worker-git");
+    std::fs::create_dir_all(&wrapper_dir)?;
+    let wrapper = wrapper_dir.join("git");
+    let script = r#"#!/bin/sh
+real_git="${AGENTMUX_REAL_GIT:-/usr/bin/git}"
+sub=""
+expect_arg=""
+for arg in "$@"; do
+  if [ -n "$expect_arg" ]; then
+    expect_arg=""
+    continue
+  fi
+  case "$arg" in
+    -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env)
+      expect_arg=1
+      ;;
+    --git-dir=*|--work-tree=*|--namespace=*|--exec-path=*|--super-prefix=*|--config-env=*)
+      ;;
+    -p|--paginate|--no-pager|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice)
+      ;;
+    -*)
+      ;;
+    *)
+      sub="$arg"
+      break
+      ;;
+  esac
+done
+case "$sub" in
+  commit|push|tag|merge|rebase|cherry-pick|am)
+    echo "AgentMux: agent runs must NOT commit or push ('$sub' is blocked). Leave all edits unstaged so the developer can review, approve, commit, and push from Changes." >&2
+    exit 1
+    ;;
+esac
+exec "$real_git" "$@"
+"#;
+    std::fs::write(&wrapper, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    let wrapper_s = wrapper_dir.to_string_lossy().to_string();
+    let base_path = crate::wakers::spawn_path();
+    let filtered: Vec<&str> = base_path
+        .split(':')
+        .filter(|d| !d.is_empty() && *d != wrapper_s)
+        .collect();
+    let real_git = filtered
+        .iter()
+        .map(|d| Path::new(d).join("git"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/git"));
+    let guarded_path = if filtered.is_empty() {
+        wrapper_s
+    } else {
+        format!("{wrapper_s}:{}", filtered.join(":"))
+    };
+
+    Ok(vec![
+        ("PATH".to_string(), guarded_path),
+        ("AGENTMUX_REAL_GIT".to_string(), real_git.to_string_lossy().to_string()),
+        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        ("GIT_CONFIG_KEY_0".to_string(), "core.hooksPath".to_string()),
+        ("GIT_CONFIG_VALUE_0".to_string(), hooks.to_string_lossy().to_string()),
+    ])
 }
 
 fn ensure_tables(v: &Vault) -> Result<()> {
@@ -118,12 +195,7 @@ pub fn prepare(v: &Vault, session: &str, workspace: &str, ticket: &str, lease_se
         }
     }
     drop(c);
-    let hooks = guard_hooks()?;
-    let env = vec![
-        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
-        ("GIT_CONFIG_KEY_0".to_string(), "core.hooksPath".to_string()),
-        ("GIT_CONFIG_VALUE_0".to_string(), hooks.to_string_lossy().to_string()),
-    ];
+    let env = worker_git_env()?;
     Ok(Some(Checkout { path, branch, env }))
 }
 
@@ -142,6 +214,14 @@ fn ensure_submodule_worktrees(v: &Vault, super_repo: &Path, super_wt: &Path, bra
         }
         let sub_src = super_repo.join(sub_rel);
         if !sub_src.join(".git").exists() {
+            continue;
+        }
+        // Only populate submodules that are actually tracked as gitlinks in super_wt; untracked
+        // nested directories in .gitmodules would otherwise appear as dirty `?? <dir>/` in super_wt.
+        let is_tracked = git(super_wt, &["ls-files", "--stage", "--", sub_rel])
+            .map(|s| s.starts_with("160000 "))
+            .unwrap_or(false);
+        if !is_tracked {
             continue;
         }
         let sub_wt = super_wt.join(sub_rel);
@@ -192,7 +272,7 @@ pub fn finish(v: &Vault, co: &Checkout, ticket: &str) -> Vec<String> {
     Command::new("git")
         .arg("-C")
         .arg(&co.path)
-        .args(["status", "--porcelain", "-z"])
+        .args(["status", "--porcelain", "--ignore-submodules=all", "-z"])
         .output()
         .ok()
         .filter(|o| o.status.success())

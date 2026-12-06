@@ -125,7 +125,9 @@ impl Core {
         //   - if 0 or 2+ profiles are in this thread -> return structured `needs_choice` listing
         //     which profile to ask so the user/caller picks cleanly instead of guessing wrong!
         let want_fam = req.to.trim().trim_start_matches('@');
-        if !req.profile_confirmed && !want_fam.is_empty() && !want_fam.contains(':') {
+        let exact_custom_bot = !want_fam.is_empty()
+            && self.vault.resolve_bot(want_fam).ok().flatten().is_some_and(|b| !b.is_default || want_fam.contains(':'));
+        if !req.profile_confirmed && !exact_custom_bot && !want_fam.is_empty() && !want_fam.contains(':') {
             let providers = self.vault.providers()?;
             let fam_profiles: Vec<Value> = providers
                 .into_iter()

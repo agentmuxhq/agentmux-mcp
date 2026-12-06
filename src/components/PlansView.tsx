@@ -5,14 +5,15 @@ import {
   ChevronDown,
   Circle,
   ClipboardCopy,
+  FileDiff,
   FileText,
   ListChecks,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Shield,
-  SlidersHorizontal,
   Target,
   Trash2,
 } from "lucide-react";
@@ -21,6 +22,7 @@ import {
   type AgentModels,
   type Overview,
   type PlanTodo,
+  type RunSnapshotSummary,
   type ThreadPlan,
 } from "../lib/api";
 import { AgentPicker, ModelPicker } from "./ComposerPickers";
@@ -47,11 +49,15 @@ export default function PlansView({
   allowEdits,
   sessionId,
   plans,
+  snapshots,
+  diffFilesCount,
   loading,
   modelsCache,
   onLoadModels,
   onRefresh,
   onExecuted,
+  onOpenChanges,
+  onRewound,
 }: {
   ov: Overview;
   roomId: string;
@@ -60,15 +66,18 @@ export default function PlansView({
   allowEdits: boolean;
   sessionId: string;
   plans: ThreadPlan[];
+  snapshots?: RunSnapshotSummary[];
+  diffFilesCount?: number;
   loading: boolean;
   modelsCache: Record<string, AgentModels>;
   onLoadModels: (agent: string, force?: boolean) => void;
   onRefresh: () => void;
   onExecuted?: () => void;
+  onOpenChanges?: () => void;
+  onRewound?: () => void;
 }) {
   const [selectedId, setSelectedId] = useState<string>("");
   const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [paramsOpen, setParamsOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
   const [draftOverview, setDraftOverview] = useState("");
@@ -80,7 +89,6 @@ export default function PlansView({
   const [execAgent, setExecAgent] = useState("gemini");
   const [execModel, setExecModel] = useState("");
   const [execEffort, setExecEffort] = useState("");
-  const [execInstructions, setExecInstructions] = useState("");
   const [execMode, setExecMode] = useState<"worktree" | "inplace" | "review">(
     hasGit ? "worktree" : "review",
   );
@@ -130,10 +138,10 @@ export default function PlansView({
       selected.agent ??
       roomMembers.find((m) => m !== "user" && !m.startsWith("grok")) ??
       "gemini";
+    const bot = ov.bots?.find((b) => b.id === fallbackAgent);
     setExecAgent(fallbackAgent);
-    setExecModel(selected.model ?? "");
-    setExecEffort(selected.reasoningEffort ?? "");
-    setExecInstructions(String(selected.params?.instructions ?? ""));
+    setExecModel(selected.model || bot?.primaryModel || "");
+    setExecEffort(selected.reasoningEffort || bot?.primaryEffort || "");
     const savedMode = selected.params?.mode;
     if (savedMode === "worktree" || savedMode === "inplace" || savedMode === "review") {
       setExecMode(savedMode);
@@ -143,21 +151,13 @@ export default function PlansView({
       setExecMode(hasGit ? "worktree" : "review");
     }
     onLoadModels(fallbackAgent);
-  }, [selected?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selected?.id, ov.bots?.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (execAgent) onLoadModels(execAgent);
   }, [execAgent, onLoadModels]);
 
   const activeModels = modelsCache[execAgent];
-  const currentReasoningLevels = useMemo(() => {
-    if (!activeModels?.models?.length) return [];
-    const base = execModel.split("@")[0];
-    const match = activeModels.models.find(
-      (m) => m.id === base || m.id === execModel,
-    );
-    return match?.reasoningLevels ?? [];
-  }, [activeModels, execModel]);
 
   const persistExecConfig = async (patch: Record<string, unknown>) => {
     if (!selected) return;
@@ -223,7 +223,6 @@ export default function PlansView({
         reasoningEffort: execEffort || null,
         params: {
           ...(selected.params ?? {}),
-          instructions: execInstructions.trim(),
           useWorktree: execMode === "worktree",
           mode: execMode,
         },
@@ -298,7 +297,6 @@ export default function PlansView({
         reasoningEffort: execEffort || null,
         params: {
           ...(selected.params ?? {}),
-          instructions: execInstructions.trim(),
           useWorktree: execMode === "worktree",
           mode: execMode,
         },
@@ -548,13 +546,24 @@ export default function PlansView({
               value={execAgent}
               direction="down"
               onChange={(a) => {
+                const bot = ov.bots?.find((b) => b.id === a);
+                const nextModel = bot?.primaryModel ?? "";
+                const nextEffort = bot?.primaryEffort ?? "";
+                const nextMode =
+                  bot && !bot.canEdit ? "review" : execMode;
                 setExecAgent(a);
-                setExecModel("");
-                setExecEffort("");
+                setExecModel(nextModel);
+                setExecEffort(nextEffort);
+                if (nextMode !== execMode) setExecMode(nextMode);
                 persistExecConfig({
                   agent: a,
-                  model: null,
-                  reasoningEffort: null,
+                  model: nextModel || null,
+                  reasoningEffort: nextEffort || null,
+                  params: {
+                    ...(selected.params ?? {}),
+                    useWorktree: nextMode === "worktree",
+                    mode: nextMode,
+                  },
                 });
               }}
               prefix="Run"
@@ -563,11 +572,31 @@ export default function PlansView({
               agent={execAgent}
               info={activeModels}
               value={execModel}
+              effort={execEffort}
               loading={false}
               direction="down"
               onChange={(m) => {
-                setExecModel(m);
-                persistExecConfig({ model: m || null });
+                const matched = activeModels?.models?.find(
+                  (x) =>
+                    x.id === m ||
+                    x.reasoningLevels?.some((l) => l.modelId === m),
+                );
+                const lvl = matched?.reasoningLevels?.find(
+                  (l) => l.modelId === m,
+                );
+                const nextModel = matched?.id ?? m;
+                const nextEffort =
+                  lvl?.id ?? matched?.defaultReasoningLevel ?? "";
+                setExecModel(nextModel);
+                setExecEffort(nextEffort);
+                persistExecConfig({
+                  model: nextModel || null,
+                  reasoningEffort: nextEffort || null,
+                });
+              }}
+              onEffortChange={(effId) => {
+                setExecEffort(effId);
+                persistExecConfig({ reasoningEffort: effId || null });
               }}
               onRefresh={() => onLoadModels(execAgent, true)}
               onCustom={async () => {
@@ -584,27 +613,6 @@ export default function PlansView({
                 }
               }}
             />
-            {currentReasoningLevels.length > 0 && (
-              <select
-                aria-label="Thinking effort"
-                value={execEffort}
-                onChange={(e) => {
-                  setExecEffort(e.target.value);
-                  persistExecConfig({
-                    reasoningEffort: e.target.value || null,
-                  });
-                }}
-                className="rounded-md border border-white/10 bg-black/40 px-2 py-1 text-[11px] text-zinc-200 outline-none"
-                title="Thinking / reasoning effort"
-              >
-                <option value="">Thinking: default</option>
-                {currentReasoningLevels.map((lvl) => (
-                  <option key={lvl.id} value={lvl.id}>
-                    Thinking: {lvl.label}
-                  </option>
-                ))}
-              </select>
-            )}
             <div className="inline-flex items-center rounded-md border border-white/10 bg-black/30 p-0.5 text-[11px]">
               {(
                 [
@@ -613,7 +621,9 @@ export default function PlansView({
                   ["review", "Review", "Read-only plan review"],
                 ] as const
               ).map(([m, label, title]) => {
-                const disabled = !hasGit && m !== "review";
+                const execBot = ov.bots?.find((b) => b.id === execAgent);
+                const roBot = Boolean(execBot && !execBot.canEdit);
+                const disabled = (!hasGit || roBot) && m !== "review";
                 const active = execMode === m;
                 return (
                   <button
@@ -621,13 +631,18 @@ export default function PlansView({
                     type="button"
                     data-testid={`plan-exec-mode-${m}`}
                     disabled={disabled}
-                    title={disabled ? "Attach a git workspace first" : title}
+                    title={
+                      roBot && m !== "review"
+                        ? `${execBot?.name ?? execAgent} is locked read-only (Review only)`
+                        : !hasGit && m !== "review"
+                          ? "Attach a git workspace first"
+                          : title
+                    }
                     onClick={() => {
                       setExecMode(m);
                       persistExecConfig({
                         params: {
                           ...(selected.params ?? {}),
-                          instructions: execInstructions.trim(),
                           useWorktree: m === "worktree",
                           mode: m,
                         },
@@ -649,18 +664,66 @@ export default function PlansView({
                 );
               })}
             </div>
-            <button
-              type="button"
-              onClick={() => setParamsOpen((p) => !p)}
-              className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] ${
-                paramsOpen || execInstructions.trim()
-                  ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
-                  : "border-white/10 bg-black/30 text-zinc-400 hover:text-zinc-200"
-              }`}
-              title="Execution params & custom instructions"
-            >
-              <SlidersHorizontal size={11} /> Params
-            </button>
+
+            {(() => {
+              const activeSnap =
+                snapshots?.find(
+                  (s) => s.planId === selected.id && s.status === "active",
+                ) ??
+                snapshots?.find((s) => s.status === "active") ??
+                null;
+              const nChanges = activeSnap?.fileCount ?? diffFilesCount ?? 0;
+              return (
+                <>
+                  {nChanges > 0 && onOpenChanges && (
+                    <button
+                      type="button"
+                      data-testid="plan-review-changes-btn"
+                      onClick={onOpenChanges}
+                      className="flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-200 hover:bg-sky-500/20"
+                      title="Inspect and approve/reject run edits before committing"
+                    >
+                      <FileDiff size={11} /> Review {nChanges} changes
+                    </button>
+                  )}
+                  {activeSnap && (
+                    <button
+                      type="button"
+                      data-testid="plan-rewind-btn"
+                      disabled={busy}
+                      onClick={async () => {
+                        const ok = await ask({
+                          title: "Rewind Plan Run?",
+                          message:
+                            "Restore all files touched by this plan run back to the exact pre-run snapshot?",
+                          confirm: "Rewind",
+                          danger: true,
+                        });
+                        if (!ok) return;
+                        setBusy(true);
+                        setMsg(null);
+                        try {
+                          await api.rewindSnapshot(sessionId, activeSnap.id);
+                          setMsg({
+                            ok: true,
+                            text: "Rewound run to pre-run snapshot.",
+                          });
+                          onRewound?.();
+                        } catch (e) {
+                          setMsg({ ok: false, text: String(e) });
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200 hover:bg-amber-500/20 disabled:opacity-40"
+                      title="Restore all files touched by this run back to pre-run state"
+                    >
+                      <RotateCcw size={11} /> Rewind
+                    </button>
+                  )}
+                </>
+              );
+            })()}
 
             <button
               type="button"
@@ -680,34 +743,6 @@ export default function PlansView({
                 : selected.status === "executing"
                   ? "Re-run Plan"
                   : "Implement"}
-            </button>
-          </div>
-        )}
-
-        {/* Collapsible Params Row */}
-        {selected && paramsOpen && (
-          <div className="mt-2 flex items-center gap-1.5 border-t border-white/5 pt-2">
-            <input
-              value={execInstructions}
-              onChange={(e) => setExecInstructions(e.target.value)}
-              placeholder="Optional execution params / constraints (e.g. temperature=0.2, run cargo test)…"
-              className="flex-1 select-text rounded-md border border-white/10 bg-black/40 px-2.5 py-1 text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-white/30"
-            />
-            <button
-              type="button"
-              className={btn}
-              onClick={() =>
-                persistExecConfig({
-                  params: {
-                    ...(selected.params ?? {}),
-                    instructions: execInstructions.trim(),
-                    useWorktree: execMode === "worktree",
-                    mode: execMode,
-                  },
-                })
-              }
-            >
-              Save
             </button>
           </div>
         )}

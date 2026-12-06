@@ -25,6 +25,9 @@ pub async fn run_headless(core: Arc<Core>) -> Result<()> {
     tokio::spawn(gw.clone().serve_http_while(move || o.load(std::sync::atomic::Ordering::SeqCst)));
     let o = owns.clone();
     tokio::spawn(core.clone().memory_worker(move || o.load(std::sync::atomic::Ordering::SeqCst)));
+    let o = owns.clone();
+    crate::routines::spawn_scheduler(core.clone(), move || o.load(std::sync::atomic::Ordering::SeqCst));
+    crate::browser::spawn_idle_reaper(core.clone());
 
     // Tunnel: once the HTTP endpoint is up, take over a running tunnel or start the permanent one.
     let g = gw.clone();

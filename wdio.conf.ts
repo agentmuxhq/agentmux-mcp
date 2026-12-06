@@ -45,6 +45,7 @@ export const config: WebdriverIO.Config = {
     openui: ["./test/e2e/specs/openui-generative.spec.ts"],
     showcase: ["./test/e2e/specs/openui-showcase.spec.ts"],
     plans: ["./test/e2e/specs/plans-mode.spec.ts"],
+    bots: ["./test/e2e/specs/bots-mode.spec.ts"],
   },
   maxInstances: 1,
   maxInstancesPerCapability: 1,

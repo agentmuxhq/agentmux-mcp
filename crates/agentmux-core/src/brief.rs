@@ -101,7 +101,11 @@ pub fn build(vault: &Vault, t: &Value, room: &Value, allow_edits: bool) -> Resul
         &format!(
             "You are @{to}, woken by AgentMux in room \"{}\" (workspace {ws}), thread \"{thread}\".{}",
             room["title"].as_str().unwrap_or(""),
-            if allow_edits { "" } else { " This run is read-only: do not modify files." }
+            if allow_edits {
+                " Leave all edits unstaged for user review: NEVER run git commit or git push."
+            } else {
+                " This run is read-only: do not modify files."
+            }
         ),
         IDENTITY,
     );
@@ -111,6 +115,14 @@ pub fn build(vault: &Vault, t: &Value, room: &Value, allow_edits: bool) -> Resul
             bail!("the project's hard rules are {} bytes, over the {RULES}-byte budget, so no agent is started (they are never cut). Shorten .knowledge/HARD_RULES.md", rules.len());
         }
         prefix.push_str(&format!("\n## Hard rules (always apply)\n{rules}\n"));
+    }
+    if let Ok(Some(bot)) = vault.resolve_bot(to) {
+        let persona = crate::bots::prompt_section(&bot);
+        if !persona.is_empty() {
+            prefix.push('\n');
+            prefix.push_str(&clip(&persona, 768));
+            prefix.push('\n');
+        }
     }
     if let Some(goal) = crate::memory::summary_of(vault, session)?.map(|s| goal_of(&s)).filter(|g| !g.is_empty()) {
         prefix.push_str(&format!("\n## Goal of this thread\n{}\n", clip(&goal, GOAL)));

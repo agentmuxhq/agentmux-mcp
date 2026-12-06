@@ -1,11 +1,100 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Root of the local vault. `AGENTMUX_HOME` overrides it (used by tests).
+/// Root of the local vault. `MESHBOT_HOME` / `AGENTMUX_HOME` override it (used by tests and VPS).
 pub fn home() -> PathBuf {
-    if let Ok(p) = std::env::var("AGENTMUX_HOME") {
+    if let Ok(p) = std::env::var("MESHBOT_HOME").or_else(|_| std::env::var("AGENTMUX_HOME")) {
         return PathBuf::from(p);
     }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".agentmux")
+    let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mesh = base.join(".meshbot");
+    if mesh.exists() {
+        return mesh;
+    }
+    let legacy = base.join(".agentmux");
+    if legacy.exists() {
+        // Safe automatic migration happens explicitly via `migrate_legacy_home_if_needed()` on startup;
+        // fallback cleanly until migrated.
+        return mesh;
+    }
+    mesh
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if sp.is_file() && !dp.exists() {
+            std::fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
+/// WAL-safe migration from `old_home` (`~/.agentmux`) into `new_home` (`~/.meshbot`):
+/// uses SQLite `VACUUM INTO` so any committed frames sitting in `vault.db-wal` are captured
+/// atomically into the new `vault.db` without losing data, and leaves `old_home` untouched as backup.
+pub fn migrate_vault_wal_safe(old_home: &Path, new_home: &Path) -> anyhow::Result<bool> {
+    if !old_home.join("vault.db").is_file() || new_home.join("vault.db").is_file() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(new_home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(new_home, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let old_db = old_home.join("vault.db");
+    let tmp_db = new_home.join("vault.db.migrating");
+    let final_db = new_home.join("vault.db");
+    let _ = std::fs::remove_file(&tmp_db);
+
+    let conn = rusqlite::Connection::open(&old_db)?;
+    let escaped = tmp_db.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+    drop(conn);
+    std::fs::rename(&tmp_db, &final_db)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&final_db, std::fs::Permissions::from_mode(0o600));
+    }
+
+    for sub in ["bots", "threads", "backups", "browser-profiles", "media"] {
+        let _ = copy_dir_recursive(&old_home.join(sub), &new_home.join(sub));
+    }
+    for file in ["secrets.json", "cloudflared.yml"] {
+        let s = old_home.join(file);
+        let d = new_home.join(file);
+        if s.is_file() && !d.exists() {
+            let _ = std::fs::copy(&s, &d);
+        }
+    }
+    Ok(true)
+}
+
+pub fn migrate_legacy_home_if_needed() {
+    if std::env::var_os("MESHBOT_HOME").is_some() || std::env::var_os("AGENTMUX_HOME").is_some() {
+        return;
+    }
+    let Some(base) = dirs::home_dir() else { return };
+    let old_home = base.join(".agentmux");
+    let new_home = base.join(".meshbot");
+    if old_home.join("vault.db").is_file() && !new_home.join("vault.db").is_file() {
+        if let Err(e) = migrate_vault_wal_safe(&old_home, &new_home) {
+            tracing::warn!("WAL-safe migration from ~/.agentmux to ~/.meshbot failed: {e}");
+        } else {
+            tracing::info!("Migrated vault cleanly (VACUUM INTO) from ~/.agentmux to ~/.meshbot");
+        }
+    }
 }
 
 pub fn db_path() -> PathBuf {

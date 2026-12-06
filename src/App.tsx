@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Brain,
@@ -9,17 +9,22 @@ import {
   Cpu,
   FileDiff,
   FileText,
-  Pencil,
+  KeyRound,
   FolderGit2,
   GitBranch,
+  Lock,
+  Menu,
   MessageSquare,
+  PanelRight,
   Plus,
+  Power,
   RefreshCw,
   Search,
   Send,
   Settings,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   agentMeta,
@@ -27,22 +32,37 @@ import {
   api,
   clock,
   inTauri,
-  isGrok,
+  onWebAuthRequired,
   providerState,
+  remainingQuotaFor,
   type AgentModels,
+  type BotConfig,
   type Detect,
   onMuxEvent,
   setKnownProviders,
+  type Gateway,
   type Message,
   type MuxEvent,
   type Overview,
   type ProviderHealth,
+  type ProviderUsage,
   type Room,
   type ThreadDiff,
   type ThreadHit,
   type ThreadPlan,
 } from "./lib/api";
-import { Avatar, Badge, Dot, btn, btnPrimary } from "./components/ui";
+import {
+  Avatar,
+  Badge,
+  BotWorkIndicator,
+  Dot,
+  MeshBotVisorLogo,
+  TypingDots,
+  btn,
+  btnPrimary,
+  type BotWorkStage,
+} from "./components/ui";
+import BotEditorModal from "./components/BotEditorModal";
 import ConnectModal from "./components/ConnectModal";
 import CleanupRoomsModal from "./components/CleanupRoomsModal";
 import InboxHelp from "./components/InboxHelp";
@@ -57,8 +77,9 @@ import {
   type PendingFile,
 } from "./components/Attachments";
 import { UpdateRow } from "./components/UpdateControls";
-import PublicAccessCard from "./components/PublicAccessCard";
 import ProviderUsageCard from "./components/ProviderUsageCard";
+import SystemMonitorCard from "./components/SystemMonitorCard";
+import BrowserViewerPanel from "./components/BrowserViewerPanel";
 import type { SubmitUiActionFn } from "./components/OpenUIBlock";
 import SettingsModal from "./components/SettingsModal";
 import ChangesView from "./components/ChangesView";
@@ -67,7 +88,7 @@ import PlanQuestionsCard from "./components/PlanQuestionsCard";
 import { AgentPicker, ModelPicker } from "./components/ComposerPickers";
 import { DialogHost, ask, promptText } from "./components/Dialogs";
 
-type RightTab = "details" | "memory" | "context" | "status";
+type RightTab = "details" | "memory" | "context" | "monitor" | "browser";
 type CenterTab = "chat" | "changes" | "plans";
 type Reply = { status: string; text: string };
 
@@ -110,6 +131,19 @@ function MessageRow({
             <Badge>
               <span className="inline-flex items-center gap-1 font-mono normal-case">
                 <Cpu size={9} /> {m.model.replace("@", " · ")}
+              </span>
+            </Badge>
+          )}
+          {m.fallbackMeta && (
+            <Badge
+              tone="amber"
+            >
+              <span
+                className="inline-flex items-center gap-1 font-mono normal-case"
+                title={`Primary ${agentMeta(m.fallbackMeta.fallbackFrom).name} failed: ${m.fallbackMeta.fallbackReason}`}
+              >
+                Fallback: {agentMeta(m.fallbackMeta.usedProvider).name}
+                {m.fallbackMeta.usedModel ? ` · ${m.fallbackMeta.usedModel}` : ""}
               </span>
             </Badge>
           )}
@@ -189,12 +223,31 @@ function ContextBlock({
 }
 
 export default function App() {
+  const [webAuthed, setWebAuthed] = useState<"checking" | "authed" | "login">(
+    inTauri() ? "authed" : "checking",
+  );
+  const [webLoginToken, setWebLoginToken] = useState("");
+  const [webLoginBusy, setWebLoginBusy] = useState(false);
+  const [webLoginErr, setWebLoginErr] = useState<string | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+  const [appVer, setAppVer] = useState<string>("1.2.0");
+
   const [ov, setOv] = useState<Overview | null>(null);
   // Whether AgentMux is registered in each agent's config. Shells out, so: on load, every minute, and after Connect changes.
   const [detect, setDetect] = useState<Record<string, Detect>>({});
   const [health, setHealth] = useState<Record<string, ProviderHealth>>({});
+  const [usageByAgent, setUsageByAgent] = useState<Record<string, ProviderUsage>>({});
+  const [gw, setGw] = useState<Gateway | null>(null);
   const [pinging, setPinging] = useState(false);
-  const [providersOpen, setProvidersOpen] = useState(false);
+  const [botsOpen, setBotsOpen] = useState(true);
+  const [botFilter, setBotFilter] = useState<"active" | "inactive" | "all">(
+    "active",
+  );
+  const [botModal, setBotModal] = useState<{
+    open: boolean;
+    bot: BotConfig | null;
+  }>({ open: false, bot: null });
   const loadDetect = useCallback(() => {
     api
       .detect()
@@ -213,24 +266,50 @@ export default function App() {
         if (refresh) setPinging(false);
       });
   }, []);
+  const loadUsage = useCallback((refresh = false) => {
+    api
+      .providerUsage(undefined, refresh)
+      .then((us) =>
+        setUsageByAgent(Object.fromEntries(us.map((u) => [u.agent, u]))),
+      )
+      .catch(() => {});
+  }, []);
   useEffect(() => {
+    if (inTauri()) return;
+    api
+      .webAuthStatus()
+      .then((s) => setWebAuthed(s.authenticated ? "authed" : "login"))
+      .catch(() => setWebAuthed("login"));
+    return onWebAuthRequired(() => setWebAuthed("login"));
+  }, []);
+
+  useEffect(() => {
+    if (webAuthed !== "authed") return;
+    api
+      .appVersion()
+      .then((v) => v?.version && setAppVer(v.version))
+      .catch(() => {});
     loadDetect();
     loadHealth(false);
+    loadUsage(false);
+    api.gatewayStatus().then(setGw).catch(() => {});
     const t = setInterval(() => {
       loadDetect();
       loadHealth(false);
+      loadUsage(false);
     }, 60_000);
     return () => clearInterval(t);
-  }, [loadDetect, loadHealth]);
+  }, [webAuthed, loadDetect, loadHealth, loadUsage]);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [running, setRunning] = useState<
-    Record<string, { from: string; to: string }>
+    Record<string, { from: string; to: string; status?: string }>
   >({});
   const [replies, setReplies] = useState<Record<string, Reply>>({});
   const [log, setLog] = useState<MuxEvent[]>([]);
-  const [rightTab, setRightTab] = useState<RightTab>("status");
+  const [rightTab, setRightTab] = useState<RightTab>("monitor");
+  const [browserEventSeq, setBrowserEventSeq] = useState(0);
   const [centerTab, setCenterTab] = useState<CenterTab>("chat");
   const [threadDiff, setThreadDiff] = useState<ThreadDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -243,7 +322,7 @@ export default function App() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [showConnect, setShowConnect] = useState(false);
   const [showSettings, setShowSettings] = useState<
-    false | "daemon" | "access" | "sync"
+    false | "daemon" | "agents" | "access" | "sync"
   >(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -272,6 +351,11 @@ export default function App() {
   const roomRef = useRef<string | null>(null);
   const sessionRef = useRef<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const prependAnchorRef = useRef<number | null>(null);
+  const THREAD_PAGE_SIZE = 8;
+  const [visibleCount, setVisibleCount] = useState(THREAD_PAGE_SIZE);
   roomRef.current = roomId;
   sessionRef.current = sessionId;
 
@@ -280,7 +364,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       const o = await api.overview();
-      setKnownProviders(o.providers, o.catalog);
+      setKnownProviders(o.providers, o.catalog, o.bots);
       setOv(o);
       setRoomId((cur) =>
         cur && o.rooms.some((r) => r.id === cur)
@@ -303,7 +387,7 @@ export default function App() {
 
   const loadDiff = useCallback(async () => {
     const sid = sessionRef.current;
-    if (!sid || !inTauri()) {
+    if (!sid || webAuthed !== "authed") {
       setThreadDiff(null);
       return;
     }
@@ -316,11 +400,11 @@ export default function App() {
     } finally {
       setDiffLoading(false);
     }
-  }, []);
+  }, [webAuthed]);
 
   const loadPlans = useCallback(async () => {
     const sid = sessionRef.current;
-    if (!sid || !inTauri()) {
+    if (!sid || webAuthed !== "authed") {
       setPlans([]);
       return;
     }
@@ -333,11 +417,11 @@ export default function App() {
     } finally {
       setPlansLoading(false);
     }
-  }, []);
+  }, [webAuthed]);
 
   // Poll as a safety net (an external daemon doesn't emit events into this window).
   useEffect(() => {
-    if (!inTauri()) return;
+    if (webAuthed !== "authed") return;
     refresh();
     // Events only come from this process. Agents connected to another AgentMux process (an
     // "external" daemon) or another synced Mac write straight to the vault, so poll the open session too.
@@ -350,17 +434,17 @@ export default function App() {
         .then((open) =>
           setRunning(
             Object.fromEntries(
-              open.map((o) => [o.id, { from: o.from, to: o.to }]),
+              open.map((o) => [o.id, { from: o.from, to: o.to, status: o.status }]),
             ),
           ),
         )
         .catch(() => {});
     }, 2500);
     return () => clearInterval(t);
-  }, [refresh, loadMessages]);
+  }, [webAuthed, refresh, loadMessages]);
 
   useEffect(() => {
-    if (!inTauri()) return;
+    if (webAuthed !== "authed") return;
     let un: (() => void) | undefined;
     onMuxEvent((e) => {
       setLog((l) => [e, ...l].slice(0, 40));
@@ -369,7 +453,7 @@ export default function App() {
         setRunning((r) => {
           const n = { ...r };
           if (d.status === "pending" || d.status === "running")
-            n[d.id] = { from: d.from, to: d.to };
+            n[d.id] = { from: d.from, to: d.to, status: d.status };
           else delete n[d.id];
           return n;
         });
@@ -381,8 +465,21 @@ export default function App() {
           setHealth((prev) => ({ ...prev, [h.agent]: h }));
         }
       }
+      if (e.kind === "tunnel") {
+        setGw(e.data as Gateway);
+      }
+      if (e.kind === "browser") {
+        setBrowserEventSeq((n) => n + 1);
+        if (e.data?.action === "opened") {
+          setRightTab("browser");
+        }
+      }
       if (e.kind === "ticket") {
         loadHealth(false);
+        const d = e.data;
+        if (d?.status === "answered" || d?.status === "failed") {
+          loadUsage(false);
+        }
       }
       if (e.kind === "ui_state") {
         loadMessages();
@@ -393,6 +490,7 @@ export default function App() {
       if (e.kind === "plan") {
         if (!e.data?.sessionId || e.data.sessionId === sessionRef.current) {
           loadPlans();
+          if (e.data?.action === "rewound") loadDiff();
         }
       }
       if (e.kind === "message") {
@@ -435,13 +533,31 @@ export default function App() {
     setCenterTab("chat");
   }, [roomId, latestSession]);
   useEffect(() => {
+    setVisibleCount(THREAD_PAGE_SIZE);
+    stickToBottomRef.current = true;
+    prependAnchorRef.current = null;
     loadMessages();
     loadDiff();
     loadPlans();
   }, [sessionId, loadMessages, loadDiff, loadPlans]);
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length]);
+
+  const visibleMessages =
+    messages.length > visibleCount
+      ? messages.slice(-visibleCount)
+      : messages;
+
+  useLayoutEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el || centerTab !== "chat") return;
+    if (prependAnchorRef.current !== null) {
+      el.scrollTop = Math.max(0, el.scrollHeight - prependAnchorRef.current);
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [visibleMessages.length, sessionId, centerTab]);
   useEffect(() => {
     if (!room || !ov) return;
     setTo((cur) => {
@@ -481,7 +597,7 @@ export default function App() {
   }, [rightTab, roomId, sessionId]);
 
   const loadModels = useCallback(async (agent: string, force = false) => {
-    if (!agent || agent === "__all__" || !inTauri()) return;
+    if (!agent || agent === "__all__" || webAuthed !== "authed") return;
     if (!force && modelsCache[agent]) return;
     setModelsLoading(true);
     try {
@@ -502,7 +618,15 @@ export default function App() {
   }, [to, loadModels]);
 
   const activeModels = to !== "__all__" ? modelsCache[to] : undefined;
-  const currentModel = to !== "__all__" ? (selectedModels[to] ?? "") : "";
+  const toBot =
+    to !== "__all__" ? ov?.bots?.find((b) => b.id === to) : undefined;
+  const botDefaultModel = toBot?.primaryModel
+    ? toBot.primaryEffort
+      ? `${toBot.primaryModel}@${toBot.primaryEffort}`
+      : toBot.primaryModel
+    : "";
+  const currentModel =
+    to !== "__all__" ? (selectedModels[to] ?? botDefaultModel) : "";
 
   const send = async () => {
     if (!room || !text.trim() || sending) return;
@@ -537,35 +661,6 @@ export default function App() {
     }
   };
 
-  /** Rename an agent, after saying what that changes. Its @id (and so every address) stays. */
-  const renameProvider = async (id: string) => {
-    const current = agentMeta(id).name;
-    const next = await promptText({
-      title: `Rename ${current}`,
-      message: `New name for @${id}:`,
-      initial: current,
-      confirm: "Next",
-    });
-    if (!next || next === current) return;
-    const ok = await ask({
-      title: "Rename for everyone?",
-      confirm: "Rename",
-      message:
-        `Rename "${current}" to "${next}"?\n\n` +
-        `• Everyone sees the new name: this app, and every agent that has worked with it (they get a notice).\n` +
-        `• The agent itself is told its new name${isGrok(id) ? " (Grok bots are woken by webhook to hear it)" : ""}.\n` +
-        `• Its address @${id} doesn't change, so nothing that asks it breaks.\n\n` +
-        `Names are unique: this fails if another agent already uses it.`,
-    });
-    if (!ok) return;
-    try {
-      await api.renameAgent(id, next);
-      refresh();
-    } catch (e) {
-      setError(String(e));
-    }
-  };
-
   const doSearch = async () => {
     if (!query.trim()) return setHits(null);
     try {
@@ -575,21 +670,80 @@ export default function App() {
     }
   };
 
-  if (!inTauri()) {
+  if (webAuthed === "checking") {
     return (
-      <div className="flex h-screen items-center justify-center p-8 text-center text-sm text-zinc-400">
-        AgentMux talks to its local daemon through Tauri. Run{" "}
-        <code className="mx-1 rounded bg-white/10 px-1.5 py-0.5">
-          bun run dev
-        </code>{" "}
-        to open the desktop app.
+      <div className="flex h-screen items-center justify-center bg-[#0E0E0E] text-sm text-zinc-400">
+        Connecting to node…
+      </div>
+    );
+  }
+  if (webAuthed === "login") {
+    const handleWebSignIn = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!webLoginToken.trim() || webLoginBusy) return;
+      setWebLoginBusy(true);
+      setWebLoginErr(null);
+      try {
+        await api.webLogin(webLoginToken);
+        setWebLoginToken("");
+        setWebAuthed("authed");
+      } catch (err) {
+        setWebLoginErr(String(err));
+      } finally {
+        setWebLoginBusy(false);
+      }
+    };
+    return (
+      <div className="flex h-screen items-center justify-center bg-[#0E0E0E] p-4 text-zinc-100">
+        <form
+          data-testid="web-login-form"
+          onSubmit={handleWebSignIn}
+          className="w-full max-w-sm space-y-4 rounded-xl border border-white/10 bg-[#151515] p-6 shadow-2xl"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-300">
+              <Lock size={16} />
+            </div>
+            <div>
+              <h1 className="text-sm font-semibold">MeshBot Node Sign-In</h1>
+              <p className="text-[11px] text-zinc-400">
+                Enter your node owner access token to unlock threads, diffs, and browser control.
+              </p>
+            </div>
+          </div>
+          {webLoginErr && (
+            <div className="rounded-md border border-red-500/30 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+              {webLoginErr}
+            </div>
+          )}
+          <input
+            type="password"
+            data-testid="web-login-token-input"
+            autoFocus
+            value={webLoginToken}
+            onChange={(e) => setWebLoginToken(e.target.value)}
+            placeholder="mb_own_..."
+            className="w-full select-text rounded-md border border-white/10 bg-black/50 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-emerald-400/50"
+          />
+          <button
+            type="submit"
+            data-testid="web-login-submit"
+            disabled={!webLoginToken.trim() || webLoginBusy}
+            className={`${btnPrimary} w-full justify-center py-2 text-xs`}
+          >
+            {webLoginBusy ? "Verifying…" : "Sign In to Node"}
+          </button>
+          <div className="text-[10.5px] leading-relaxed text-zinc-500">
+            Run <code className="rounded bg-white/10 px-1">agentmux web-token</code> on your VPS or check Settings → Public Access on desktop. Remote bot MCP tokens cannot unlock this UI.
+          </div>
+        </form>
       </div>
     );
   }
   if (!ov)
     return (
-      <div className="flex h-screen items-center justify-center text-sm text-zinc-500">
-        Starting AgentMux…
+      <div className="flex h-screen items-center justify-center bg-[#0E0E0E] text-sm text-zinc-500">
+        Starting MeshBot…
       </div>
     );
 
@@ -600,142 +754,359 @@ export default function App() {
   const connectedCount = ov.providers.filter((p) => p.connectedAt).length;
 
   return (
-    <div className="flex h-screen bg-[#0E0E0E] text-zinc-100">
-      {/* ───────── Left: providers + rooms ───────── */}
-      <aside className="flex w-72 shrink-0 flex-col border-r border-white/10 bg-[#121212]">
-        <div data-tauri-drag-region className="h-12 shrink-0" />
-        <div className="px-3 pb-3">
-          <div className="flex items-center gap-2 rounded-md border border-white/10 bg-black/30 px-2.5 py-1.5">
-            <Search size={13} className="text-zinc-500" />
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && doSearch()}
-              placeholder="Search all threads"
-              className="min-w-0 flex-1 select-text bg-transparent text-xs outline-none placeholder:text-zinc-600"
-            />
+    <div className="relative flex h-screen overflow-hidden bg-[#0E0E0E] text-zinc-100">
+      {/* Mobile backdrop for slide-over drawers */}
+      {(mobileNavOpen || mobileInspectorOpen) && (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 md:hidden"
+          onClick={() => {
+            setMobileNavOpen(false);
+            setMobileInspectorOpen(false);
+          }}
+        />
+      )}
+
+      {/* ───────── Left: bots + rooms ───────── */}
+      <aside
+        className={`${
+          mobileNavOpen ? "fixed inset-y-0 left-0 z-40 flex" : "hidden md:flex"
+        } w-72 shrink-0 flex-col border-r border-white/10 bg-[#121212]`}
+      >
+        <div
+          data-tauri-drag-region
+          className="flex h-11 shrink-0 items-center justify-end px-3 md:block"
+        >
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            className="rounded p-1 text-zinc-400 hover:bg-white/10 md:hidden"
+            title="Close navigation"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div
+          data-testid="meshbot-brand-header"
+          className="flex items-center gap-2.5 px-3.5 pb-3 pt-0.5"
+          title={`MeshBot v${appVer}`}
+        >
+          <MeshBotVisorLogo size={30} />
+          <div className="flex min-w-0 items-baseline gap-2">
+            <span className="font-display text-[15px] font-bold tracking-tight text-white">
+              MeshBot
+            </span>
+            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+              v{appVer}
+            </span>
           </div>
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col">
           <div
-            className={`shrink-0 px-2 ${providersOpen ? "max-h-[45%] overflow-y-auto pb-2" : "pb-1"}`}
+            className={`shrink-0 px-2 ${botsOpen ? "max-h-[45%] overflow-y-auto pb-2" : "pb-1"}`}
           >
+            {/* Bots Section: Named Team Agents (Primary + Fallback + Harness + Soul/Rules/Memory + Quota Ring) */}
             <div className="sticky top-0 z-10 -mx-2 mb-1 flex items-center justify-between bg-[#121212] px-4 pb-1 pt-1">
               <button
                 type="button"
-                data-testid="providers-toggle"
-                onClick={() => setProvidersOpen((o) => !o)}
+                data-testid="bots-toggle"
+                onClick={() => setBotsOpen((o) => !o)}
                 className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left text-[11px] font-semibold uppercase tracking-wide text-zinc-500 hover:text-zinc-300"
-                title={providersOpen ? "Collapse providers" : "Expand providers"}
+                title={botsOpen ? "Collapse bots" : "Expand bots"}
               >
-                {providersOpen ? (
+                {botsOpen ? (
                   <ChevronDown size={12} className="shrink-0" />
                 ) : (
                   <ChevronRight size={12} className="shrink-0" />
                 )}
-                <span>Providers</span>
-                {!providersOpen && (
-                  <span className="ml-1 flex items-center gap-1 font-mono text-[10px] font-normal text-zinc-500">
-                    <span>
-                      {
-                        ov.providers.filter(
-                          (p) =>
-                            providerState(
-                              p.id,
-                              !!p.connectedAt,
-                              detect[p.id],
-                              health[p.id],
-                            ).on,
-                        ).length
-                      }
-                      /{ov.providers.length}
-                    </span>
-                  </span>
-                )}
+                <span>Bots</span>
+                <span className="ml-1 font-mono text-[10px] font-normal text-zinc-500">
+                  {(ov.bots ?? []).length}
+                </span>
               </button>
               <div className="flex items-center gap-0.5">
                 <button
-                  onClick={() => loadHealth(true)}
+                  type="button"
+                  onClick={() => {
+                    loadHealth(true);
+                    loadUsage(true);
+                  }}
                   disabled={pinging}
                   className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-40"
-                  title="Ping all providers"
+                  title="Refresh bot health & quota rings"
                 >
                   <RefreshCw size={12} className={pinging ? "animate-spin" : ""} />
                 </button>
                 <button
-                  onClick={() => (setConnectInit({}), setShowConnect(true))}
+                  type="button"
+                  data-testid="manage-providers-btn"
+                  onClick={() => setShowSettings("agents")}
                   className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
-                  title="Connect a provider"
+                  title="Providers & Connections (Settings)"
+                >
+                  <KeyRound size={12} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="new-bot-btn"
+                  onClick={() => setBotModal({ open: true, bot: null })}
+                  className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+                  title="Create a new Bot"
                 >
                   <Plus size={14} />
                 </button>
               </div>
             </div>
-            {providersOpen && (
-              <>
-                {ov.providers.map((p) => {
-                  const h = health[p.id];
-                  const st = providerState(p.id, !!p.connectedAt, detect[p.id], h);
-                  return (
-                    <button
-                      key={p.id}
-                      data-testid={`provider-row-${p.id}`}
-                      onClick={() => (
-                        setConnectInit({ agent: p.id, scope: "edit" }),
-                        setShowConnect(true)
-                      )}
-                      title={h?.detail || st.label}
-                      className="group flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-white/5"
-                    >
-                      <Avatar id={p.id} size={26} />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1">
-                          <span className="truncate text-[13px] font-medium">
-                            {agentMeta(p.id).name}
-                          </span>
-                          <span
-                            role="button"
-                            title="Rename"
-                            className="hidden rounded p-0.5 text-zinc-500 hover:bg-white/10 hover:text-white group-hover:inline-flex"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              renameProvider(p.id);
-                            }}
+            {botsOpen && (() => {
+              const allBots = ov.bots ?? [];
+              const activeBots = allBots.filter((b) => b.enabled);
+              const inactiveBots = allBots.filter((b) => !b.enabled);
+              const visibleBots =
+                botFilter === "active"
+                  ? activeBots
+                  : botFilter === "inactive"
+                    ? inactiveBots
+                    : allBots;
+              return (
+                <div className="mb-2 space-y-1.5">
+                  <div
+                    data-testid="bots-filter-bar"
+                    className="mx-1 grid grid-cols-3 rounded-md border border-white/10 bg-black/35 p-0.5 text-[10.5px]"
+                  >
+                    {(
+                      [
+                        ["active", "Active", activeBots.length],
+                        ["inactive", "Inactive", inactiveBots.length],
+                        ["all", "All", allBots.length],
+                      ] as const
+                    ).map(([key, label, count]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        data-testid={`bots-filter-${key}`}
+                        onClick={() => setBotFilter(key)}
+                        className={`flex items-center justify-center gap-1 rounded py-0.5 transition ${
+                          botFilter === key
+                            ? "bg-white/12 font-medium text-white"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        <span>{label}</span>
+                        <span className="font-mono text-[9.5px] opacity-75">
+                          {count}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {visibleBots.length === 0 ? (
+                    <div className="px-2 py-2 text-center text-[11px] text-zinc-500">
+                      {botFilter === "inactive"
+                        ? "No inactive bots. Pause any Bot via hover or its editor."
+                        : botFilter === "active"
+                          ? "No active bots. Switch to Inactive or All, or click + to create one."
+                          : "No bots yet. Click + to create one."}
+                    </div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {visibleBots.map((b) => {
+                        const h = health[b.id] ?? health[b.primaryProvider];
+                        const prov = ov.providers.find(
+                          (p) => p.id === b.primaryProvider,
+                        );
+                        const st = providerState(
+                          b.primaryProvider,
+                          Boolean(prov?.connectedAt),
+                          detect[b.primaryProvider],
+                          h,
+                        );
+                        const quota = remainingQuotaFor(
+                          usageByAgent[b.primaryProvider],
+                        );
+                        const botTickets = Object.values(running).filter(
+                          (t) => t.to === b.id,
+                        );
+                        const workStage: BotWorkStage | null =
+                          botTickets.length === 0
+                            ? null
+                            : prov?.wakeKind === "inbox" ||
+                                botTickets.every((t) => t.status === "pending")
+                              ? "queued"
+                              : !b.canEdit ||
+                                  b.role === "reviewer" ||
+                                  b.role === "researcher" ||
+                                  b.role === "architect"
+                                ? "scanning"
+                                : "coding";
+                        const activeLabel =
+                          workStage === "queued"
+                            ? "Queued"
+                            : workStage === "scanning"
+                              ? b.role === "reviewer"
+                                ? "Reviewing"
+                                : b.role === "researcher"
+                                  ? "Researching"
+                                  : b.role === "architect"
+                                    ? "Planning"
+                                    : "Scanning"
+                              : b.role === "coder"
+                                ? "Coding"
+                                : "Working";
+                        return (
+                          <button
+                            key={b.id}
+                            data-testid={`bot-row-${b.id}`}
+                            onClick={() => setBotModal({ open: true, bot: b })}
+                            title={
+                              workStage
+                                ? `@${b.id} · ${activeLabel} (${botTickets.length} active)`
+                                : quota
+                                  ? `@${b.id} · ${quota.summary}`
+                                  : `@${b.id} · ${b.role} · harness=${b.harness} · primary=${b.primaryProvider}`
+                            }
+                            className={`group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-white/5 ${
+                              workStage === "coding"
+                                ? "bg-emerald-500/[0.06]"
+                                : workStage === "scanning"
+                                  ? "bg-sky-500/[0.06]"
+                                  : workStage === "queued"
+                                    ? "bg-amber-500/[0.05]"
+                                    : ""
+                            } ${!b.enabled ? "opacity-55" : ""}`}
                           >
-                            <Pencil size={11} />
-                          </span>
-                        </div>
-                        <div className="truncate text-[11px] text-zinc-500">
-                          {st.tone === "red"
-                            ? h?.detail || st.label
-                            : st.tone === "amber"
-                              ? st.label
-                              : st.on
-                                ? p.description || `seen ${ago(p.lastSeen)}`
-                                : isGrok(p.id) && !p.registered
-                                  ? "not connected · Grok Bot"
-                                  : st.label}
-                        </div>
-                      </div>
-                      <Dot on={st.on} pulse={st.pulse} tone={st.tone} />
-                    </button>
-                  );
-                })}
-                <button
-                  onClick={() => (
-                    setConnectInit({ agent: "grok", scope: "add" }),
-                    setShowConnect(true)
+                            <Avatar
+                              id={b.id}
+                              size={24}
+                              ringPct={quota?.remainingPct}
+                              ringColor={quota?.color}
+                              ringTitle={quota?.summary}
+                              workingStage={workStage}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-[13px] font-medium">
+                                  {b.name}
+                                </span>
+                                {!b.enabled && (
+                                  <span className="rounded bg-zinc-500/20 px-1 text-[9px] text-zinc-400">
+                                    off
+                                  </span>
+                                )}
+                                {!b.canEdit && (
+                                  <span className="rounded bg-white/10 px-1 text-[9px] text-zinc-400">
+                                    RO
+                                  </span>
+                                )}
+                                {b.harness === "hermes" && (
+                                  <span className="rounded bg-sky-500/15 px-1 text-[9px] text-sky-300">
+                                    hermes
+                                  </span>
+                                )}
+                              </div>
+                              {workStage ? (
+                                <div
+                                  className={`flex items-center gap-1.5 truncate text-[10.5px] font-medium ${
+                                    workStage === "coding"
+                                      ? "text-emerald-300"
+                                      : workStage === "scanning"
+                                        ? "text-sky-300"
+                                        : "text-amber-300"
+                                  }`}
+                                >
+                                  <span>{activeLabel}</span>
+                                  <TypingDots />
+                                  {botTickets.length > 1 && (
+                                    <span className="font-mono text-[9.5px] opacity-80">
+                                      ×{botTickets.length}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="truncate text-[10.5px] text-zinc-500">
+                                  {b.role} · {b.primaryModel || b.primaryProvider}
+                                  {b.fallbacks.length > 0
+                                    ? ` (+${b.fallbacks.length} fb)`
+                                    : ""}
+                                  {quota ? ` · ${quota.remainingPct}% left` : ""}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <span
+                                role="button"
+                                data-testid={`toggle-bot-row-${b.id}`}
+                                title={
+                                  b.enabled
+                                    ? `Deactivate ${b.name} (keeps SOUL, RULES & MEMORY)`
+                                    : `Activate ${b.name}`
+                                }
+                                className="hidden rounded p-0.5 text-zinc-500 hover:bg-white/10 hover:text-amber-300 group-hover:inline-flex"
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  try {
+                                    await api.updateBot(b.id, {
+                                      enabled: !b.enabled,
+                                    });
+                                    refresh();
+                                  } catch (err) {
+                                    setError(String(err));
+                                  }
+                                }}
+                              >
+                                <Power size={11} />
+                              </span>
+                              <span
+                                role="button"
+                                data-testid={`delete-bot-row-${b.id}`}
+                                title={`Permanently delete ${b.name}`}
+                                className="hidden rounded p-0.5 text-zinc-500 hover:bg-white/10 hover:text-red-300 group-hover:inline-flex"
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  const typed = await promptText({
+                                    title: `Permanently delete "${b.name}"?`,
+                                    confirm: "Delete Bot permanently",
+                                    danger: true,
+                                    mustMatch: b.name,
+                                    placeholder: b.name,
+                                    message:
+                                      `This action is PERMANENT and cannot be undone.\n\n` +
+                                      `Everything belonging to @${b.id} will be erased:\n` +
+                                      `• Bot configuration, primary/fallback chain & guardrails\n` +
+                                      `• SOUL.md, RULES.md, and MEMORY.md (on disk + synced memories)\n` +
+                                      `• Any isolated harness folder and room memberships\n\n` +
+                                      `Tip: Use the power toggle if you only want to deactivate it temporarily.\n` +
+                                      `(Underlying Provider credentials in Settings stay untouched.)\n\n` +
+                                      `Type "${b.name}" to confirm:`,
+                                  });
+                                  if (!typed) return;
+                                  try {
+                                    await api.deleteBot(b.id);
+                                    refresh();
+                                  } catch (err) {
+                                    setError(String(err));
+                                  }
+                                }}
+                              >
+                                <Trash2 size={11} />
+                              </span>
+                              {workStage ? (
+                                <BotWorkIndicator
+                                  stage={workStage}
+                                  title={`${activeLabel} (${botTickets.length} active)`}
+                                />
+                              ) : (
+                                <Dot on={st.on} pulse={st.pulse} tone={st.tone} />
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
-                  className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12px] text-zinc-500 hover:bg-white/5 hover:text-zinc-300"
-                >
-                  <span className="flex h-[26px] w-[26px] items-center justify-center rounded-full border border-dashed border-white/20">
-                    <Plus size={12} />
-                  </span>
-                  Add Grok bot
-                </button>
-              </>
-            )}
+                </div>
+              );
+            })()}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto border-t border-white/5 px-2">
             <div className="sticky top-0 z-10 -mx-2 mb-1 flex items-center justify-between bg-[#121212] px-4 pb-1 pt-3">
@@ -761,13 +1132,39 @@ export default function App() {
                 </button>
               </span>
             </div>
+            <div className="px-1 pb-2">
+              <div className="flex items-center gap-2 rounded-md border border-white/10 bg-black/30 px-2.5 py-1.5">
+                <Search size={12} className="text-zinc-500" />
+                <input
+                  data-testid="search-rooms-input"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    if (!e.target.value.trim()) setHits(null);
+                  }}
+                  onKeyDown={(e) => e.key === "Enter" && doSearch()}
+                  placeholder="Search rooms & threads"
+                  className="min-w-0 flex-1 select-text bg-transparent text-xs outline-none placeholder:text-zinc-600"
+                />
+              </div>
+            </div>
             {ov.rooms.length === 0 && (
               <div className="px-2 py-2 text-[11px] leading-relaxed text-zinc-600">
                 Rooms appear when an agent works in a repo, or add one with +.
                 You choose the folder and which providers take part.
               </div>
             )}
-            {ov.rooms.map((r) => (
+            {ov.rooms
+              .filter((r) => {
+                const q = query.trim().toLowerCase();
+                if (!q || hits) return true;
+                return (
+                  r.title.toLowerCase().includes(q) ||
+                  (r.branch ?? "").toLowerCase().includes(q) ||
+                  r.workspacePath.toLowerCase().includes(q)
+                );
+              })
+              .map((r) => (
               <button
                 key={r.id}
                 onClick={() => {
@@ -799,6 +1196,74 @@ export default function App() {
           </div>
         </div>
 
+        {/* Global Infrastructure Strip (Daemon + Public Access) -> opens matching Settings tab */}
+        <div
+          data-testid="global-status-strip"
+          className="grid grid-cols-2 gap-1.5 border-t border-white/10 px-3 py-2 text-[11px]"
+        >
+          <button
+            type="button"
+            data-testid="global-daemon-pill"
+            onClick={() => setShowSettings("daemon")}
+            title={`Local daemon: ${ov.daemon} (${ov.socket}) — click to configure`}
+            className="flex items-center gap-1.5 rounded-md border border-white/10 bg-black/30 px-2 py-1 text-left text-zinc-300 transition hover:border-white/25 hover:bg-white/5"
+          >
+            <Dot
+              on={ov.daemon === "embedded" || ov.daemon === "external"}
+              tone={
+                ov.daemon.startsWith("error")
+                  ? "red"
+                  : ov.daemon === "off"
+                    ? "zinc"
+                    : "green"
+              }
+            />
+            <span className="truncate font-medium">Daemon</span>
+            <span className="ml-auto font-mono text-[9.5px] text-zinc-500">
+              {ov.daemon === "off" || ov.daemon.startsWith("error")
+                ? ov.daemon
+                : "on"}
+            </span>
+          </button>
+          <button
+            type="button"
+            data-testid="global-tunnel-pill"
+            onClick={() => setShowSettings("access")}
+            title={
+              gw?.url
+                ? `Public access: ${gw.state} (${gw.url}) — click to manage`
+                : `Public access: ${gw?.state ?? "off"} — click to manage`
+            }
+            className="flex items-center gap-1.5 rounded-md border border-white/10 bg-black/30 px-2 py-1 text-left text-zinc-300 transition hover:border-white/25 hover:bg-white/5"
+          >
+            <Dot
+              on={gw?.state === "running"}
+              pulse={gw?.state === "starting"}
+              tone={
+                gw?.state === "error"
+                  ? "red"
+                  : gw?.state === "running"
+                    ? gw.permanent && !gw.verified
+                      ? "amber"
+                      : "green"
+                    : gw?.state === "starting"
+                      ? "amber"
+                      : "zinc"
+              }
+            />
+            <span className="truncate font-medium">Public</span>
+            <span className="ml-auto font-mono text-[9.5px] text-zinc-500">
+              {gw?.state === "running"
+                ? "live"
+                : gw?.state === "starting"
+                  ? "…"
+                  : gw?.state === "error"
+                    ? "err"
+                    : "off"}
+            </span>
+          </button>
+        </div>
+
         <UpdateRow />
         <button
           onClick={() => setShowSettings("daemon")}
@@ -815,8 +1280,17 @@ export default function App() {
       <main className="flex min-w-0 flex-1 flex-col">
         <div
           data-tauri-drag-region
-          className="flex h-12 shrink-0 items-center gap-3 border-b border-white/10 px-6"
+          className="flex h-12 shrink-0 items-center gap-2 border-b border-white/10 px-3 md:gap-3 md:px-6"
         >
+          <button
+            type="button"
+            data-testid="mobile-nav-btn"
+            onClick={() => setMobileNavOpen(true)}
+            className="rounded p-1.5 text-zinc-400 hover:bg-white/10 md:hidden"
+            title="Open rooms & bots"
+          >
+            <Menu size={16} />
+          </button>
           {room ? (
             <>
               <EditableTitle
@@ -915,9 +1389,18 @@ export default function App() {
             </>
           ) : (
             <span className="pointer-events-none text-sm text-zinc-500">
-              AgentMux
+              MeshBot
             </span>
           )}
+          <button
+            type="button"
+            data-testid="mobile-inspector-btn"
+            onClick={() => setMobileInspectorOpen(true)}
+            className="ml-auto rounded p-1.5 text-zinc-400 hover:bg-white/10 md:hidden"
+            title="Open monitor, browser & details"
+          >
+            <PanelRight size={16} />
+          </button>
         </div>
 
         {room && room.sessions.length > 0 && (
@@ -952,6 +1435,7 @@ export default function App() {
                     <MessageSquare size={11} /> Chat
                   </button>
                   <button
+                    data-testid="tab-changes"
                     onClick={() => {
                       setCenterTab("changes");
                       loadDiff();
@@ -1011,7 +1495,26 @@ export default function App() {
           </div>
         )}
 
-        <div className={`min-h-0 flex-1 ${centerTab === "plans" ? "overflow-hidden" : "overflow-y-auto"}`}>
+        <div
+          ref={chatScrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (centerTab !== "chat") return;
+            stickToBottomRef.current =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+            if (
+              el.scrollTop < 64 &&
+              visibleCount < messages.length &&
+              prependAnchorRef.current === null
+            ) {
+              prependAnchorRef.current = el.scrollHeight;
+              setVisibleCount((c) =>
+                Math.min(messages.length, c + THREAD_PAGE_SIZE),
+              );
+            }
+          }}
+          className={`min-h-0 flex-1 ${centerTab === "plans" ? "overflow-hidden" : "overflow-y-auto"}`}
+        >
           {hits ? (
             <div className="p-6">
               <div className="mb-3 text-xs text-zinc-500">
@@ -1084,8 +1587,17 @@ export default function App() {
               sessionId={sessionId}
               diff={threadDiff}
               loading={diffLoading}
+              defaultCommitMessage={
+                plans[0]?.title ||
+                room.sessions.find((s) => s.id === sessionId)?.title ||
+                undefined
+              }
               onRefresh={loadDiff}
               onDiffChange={(next) => setThreadDiff(next)}
+              onRewound={() => {
+                loadPlans();
+                loadDiff();
+              }}
             />
           ) : centerTab === "plans" && sessionId ? (
             <PlansView
@@ -1096,6 +1608,8 @@ export default function App() {
               allowEdits={Boolean(room.allowEdits)}
               sessionId={sessionId}
               plans={plans}
+              snapshots={threadDiff?.snapshots}
+              diffFilesCount={threadDiff?.totalFiles ?? 0}
               loading={plansLoading}
               modelsCache={modelsCache}
               onLoadModels={loadModels}
@@ -1104,12 +1618,38 @@ export default function App() {
                 refresh();
               }}
               onExecuted={() => setCenterTab("chat")}
+              onOpenChanges={() => {
+                setCenterTab("changes");
+                loadDiff();
+              }}
+              onRewound={() => {
+                loadPlans();
+                loadDiff();
+              }}
             />
           ) : messages.length === 0 ? (
             <Starter ov={ov} room={room} onPick={(id) => setTo(id)} />
           ) : (
             <>
-              {messages.map((m) => (
+              {messages.length > visibleCount && (
+                <div className="flex justify-center border-b border-white/5 py-2">
+                  <button
+                    type="button"
+                    data-testid="load-older-messages-btn"
+                    onClick={() => {
+                      const el = chatScrollRef.current;
+                      if (el) prependAnchorRef.current = el.scrollHeight;
+                      setVisibleCount((c) =>
+                        Math.min(messages.length, c + THREAD_PAGE_SIZE),
+                      );
+                    }}
+                    className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11px] text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+                  >
+                    ↑ Load older ({messages.length - visibleCount} more)
+                  </button>
+                </div>
+              )}
+              {visibleMessages.map((m) => (
                 <MessageRow
                   key={m.id}
                   m={m}
@@ -1157,40 +1697,68 @@ export default function App() {
 
         {ov && <InboxHelp ov={ov} waiting={Object.entries(running)} />}
         {myRunning.length > 0 && (
-          <div className="border-t border-white/10 px-6 py-2 text-xs text-amber-300">
-            {myRunning.map(([id, t]) => (
-              <div key={id} className="flex items-center gap-2">
-                <Dot on={false} pulse tone="amber" />
-                {ov.providers.find((x) => x.id === t.to)?.wakeKind ===
-                "inbox" ? (
-                  <>
-                    @{t.from}&apos;s question is waiting in @{t.to}&apos;s inbox
-                    until it&apos;s next used…
-                  </>
-                ) : (
-                  <>
-                    @{t.to} is working on @{t.from}&apos;s question…
-                  </>
-                )}{" "}
-                <span className="font-mono text-zinc-600">{id}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    api
-                      .cancelTicket(id)
-                      .then(() => {
-                        refresh();
-                        loadMessages();
-                        loadHealth(false);
-                      })
-                      .catch((e) => setError(String(e)))
-                  }
-                  className="ml-auto rounded border border-amber-400/30 px-1.5 py-0.5 text-[10.5px] text-amber-200 hover:bg-amber-400/10"
-                >
-                  Cancel
-                </button>
-              </div>
-            ))}
+          <div className="space-y-1 border-t border-white/10 px-6 py-2 text-xs text-zinc-200">
+            {myRunning.map(([id, t]) => {
+              const b = ov.bots?.find((x) => x.id === t.to);
+              const prov = ov.providers.find(
+                (x) => x.id === (b?.primaryProvider ?? t.to),
+              );
+              const stage: BotWorkStage =
+                prov?.wakeKind === "inbox" || t.status === "pending"
+                  ? "queued"
+                  : b &&
+                      (!b.canEdit ||
+                        b.role === "reviewer" ||
+                        b.role === "researcher" ||
+                        b.role === "architect")
+                    ? "scanning"
+                    : "coding";
+              return (
+                <div key={id} className="flex items-center gap-2">
+                  <BotWorkIndicator stage={stage} />
+                  {stage === "queued" ? (
+                    <span className="text-amber-300">
+                      @{t.from}&apos;s question is queued for @{t.to}
+                    </span>
+                  ) : (
+                    <span
+                      className={
+                        stage === "coding" ? "text-emerald-300" : "text-sky-300"
+                      }
+                    >
+                      {agentMeta(t.to).name} is working on @{t.from}&apos;s
+                      question
+                    </span>
+                  )}
+                  <TypingDots
+                    className={
+                      stage === "coding"
+                        ? "text-emerald-300"
+                        : stage === "scanning"
+                          ? "text-sky-300"
+                          : "text-amber-300"
+                    }
+                  />
+                  <span className="font-mono text-zinc-600">{id}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      api
+                        .cancelTicket(id)
+                        .then(() => {
+                          refresh();
+                          loadMessages();
+                          loadHealth(false);
+                        })
+                        .catch((e) => setError(String(e)))
+                    }
+                    className="ml-auto rounded border border-amber-400/30 px-1.5 py-0.5 text-[10.5px] text-amber-200 hover:bg-amber-400/10"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
         {error && (
@@ -1316,23 +1884,42 @@ export default function App() {
       </main>
 
       {/* ───────── Right: inspector ───────── */}
-      <aside className="flex w-80 shrink-0 flex-col border-l border-white/10 bg-[#121212]">
+      <aside
+        className={`${
+          mobileInspectorOpen
+            ? "fixed inset-y-0 right-0 z-40 flex"
+            : "hidden md:flex"
+        } w-80 max-w-[92vw] shrink-0 flex-col border-l border-white/10 bg-[#121212]`}
+      >
         <div
           data-tauri-drag-region
           className="flex h-12 shrink-0 items-end gap-1 border-b border-white/10 px-3 pb-2"
         >
-          {(["details", "memory", "context", "status"] as RightTab[]).map(
+          <button
+            type="button"
+            onClick={() => setMobileInspectorOpen(false)}
+            className="mr-1 rounded p-1 text-zinc-400 hover:bg-white/10 md:hidden"
+            title="Close inspector"
+          >
+            <X size={14} />
+          </button>
+          {(["details", "memory", "context", "monitor", "browser"] as RightTab[]).map(
             (t) => (
               <button
                 key={t}
+                data-testid={`right-tab-${t}`}
                 onClick={() => setRightTab(t)}
-                className={`rounded-md px-3 py-1 text-xs capitalize ${rightTab === t ? "bg-white/10" : "text-zinc-500 hover:bg-white/5"}`}
+                className={`rounded-md px-2.5 py-1 text-xs capitalize ${rightTab === t ? "bg-white/10" : "text-zinc-500 hover:bg-white/5"}`}
               >
                 {t === "context"
-                  ? "Shared context"
+                  ? "Context"
                   : t === "memory"
                     ? "Memory"
-                    : t}
+                    : t === "monitor"
+                      ? "Monitor"
+                      : t === "browser"
+                        ? "Browser"
+                        : t}
               </button>
             ),
           )}
@@ -1555,50 +2142,16 @@ export default function App() {
               <div className="text-xs text-zinc-600">Select a room.</div>
             ))}
 
-          {rightTab === "status" && (
+          {rightTab === "browser" && (
+            <BrowserViewerPanel
+              bots={ov.bots ?? []}
+              eventSeq={browserEventSeq}
+            />
+          )}
+
+          {rightTab === "monitor" && (
             <div className="space-y-5 text-xs">
-              <div className="rounded-lg border border-white/10 p-3">
-                <div className="mb-2 flex items-center gap-2">
-                  <Dot
-                    on={ov.daemon === "embedded" || ov.daemon === "external"}
-                  />
-                  <span className="font-display text-sm font-semibold">
-                    Local daemon
-                  </span>
-                  <Badge
-                    tone={
-                      ov.daemon.startsWith("error")
-                        ? "red"
-                        : ov.daemon === "off"
-                          ? "zinc"
-                          : "green"
-                    }
-                  >
-                    {ov.daemon}
-                  </Badge>
-                  <button
-                    className={`${btn} ml-auto`}
-                    onClick={() =>
-                      api
-                        .setDaemon(
-                          ov.daemon === "off" || ov.daemon.startsWith("error"),
-                        )
-                        .then(refresh)
-                        .catch((e) => setError(String(e)))
-                    }
-                  >
-                    {ov.daemon === "off" || ov.daemon.startsWith("error")
-                      ? "Turn on"
-                      : "Turn off"}
-                  </button>
-                </div>
-                <div className="break-all font-mono text-[10.5px] text-zinc-500">
-                  {ov.daemon === "off"
-                    ? "Off: agents can't reach AgentMux, and the tunnel is down."
-                    : ov.socket}
-                </div>
-              </div>
-              <PublicAccessCard onManage={() => setShowSettings("access")} />
+              <SystemMonitorCard />
               <ProviderUsageCard
                 activeAgent={to}
                 providers={ov.providers}
@@ -1624,9 +2177,15 @@ export default function App() {
                     h,
                   );
                   return (
-                    <div
+                    <button
+                      type="button"
                       key={p.id}
-                      className="mb-1.5 flex items-center gap-2"
+                      data-testid={`status-provider-row-${p.id}`}
+                      onClick={() => (
+                        setConnectInit({ agent: p.id, scope: "edit" }),
+                        setShowConnect(true)
+                      )}
+                      className="mb-1 flex w-full items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-white/5"
                       title={h?.detail || st.label}
                     >
                       <Dot on={st.on} pulse={st.pulse} tone={st.tone} />
@@ -1647,7 +2206,7 @@ export default function App() {
                       <span className="text-zinc-600">
                         {p.connectedAt ? `${p.calls} · ${ago(p.lastSeen)}` : "—"}
                       </span>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -1705,6 +2264,14 @@ export default function App() {
           onRefreshHealth={(force) => loadHealth(force)}
           onClose={() => (setShowConnect(false), loadDetect(), loadHealth(false))}
           onChanged={() => (refresh(), loadDetect(), loadHealth(true))}
+        />
+      )}
+      {botModal.open && (
+        <BotEditorModal
+          ov={ov}
+          initialBot={botModal.bot}
+          onClose={() => setBotModal({ open: false, bot: null })}
+          onSaved={() => refresh()}
         />
       )}
       {showNewRoom && (

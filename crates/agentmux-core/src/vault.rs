@@ -132,6 +132,109 @@ CREATE TABLE IF NOT EXISTS am_plan(
   created_by TEXT NOT NULL, active_ticket_id TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_plan_session ON am_plan(session_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS am_run_snapshot(
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  plan_id TEXT,
+  pre_todos_json TEXT,
+  agent TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'capturing',
+  created_at TEXT NOT NULL,
+  finished_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_run_snapshot_session ON am_run_snapshot(session_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS am_run_snapshot_repo(
+  snapshot_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  worktree_path TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  pre_head_oid TEXT,
+  pre_dirty_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY(snapshot_id, repo));
+CREATE TABLE IF NOT EXISTS am_run_snapshot_file(
+  snapshot_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  status TEXT NOT NULL,
+  pre_existed INTEGER NOT NULL DEFAULT 0,
+  pre_backup_path TEXT,
+  review_status TEXT NOT NULL DEFAULT 'pending',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(snapshot_id, repo, rel_path));
+CREATE TABLE IF NOT EXISTS am_repo_approved(
+  session_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(session_id, repo, rel_path));
+CREATE TABLE IF NOT EXISTS am_bot(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  avatar TEXT,
+  color TEXT,
+  role TEXT NOT NULL DEFAULT 'coder',
+  harness TEXT NOT NULL DEFAULT 'native',
+  primary_provider TEXT NOT NULL,
+  primary_model TEXT,
+  primary_effort TEXT,
+  fallbacks_json TEXT NOT NULL DEFAULT '[]',
+  auxiliary_provider TEXT,
+  auxiliary_model TEXT,
+  can_edit INTEGER NOT NULL DEFAULT 1,
+  allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+  denied_commands_json TEXT NOT NULL DEFAULT '[]',
+  dos_json TEXT NOT NULL DEFAULT '[]',
+  donts_json TEXT NOT NULL DEFAULT '[]',
+  memory_char_limit INTEGER NOT NULL DEFAULT 2200,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS am_routine (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  session_topic TEXT NOT NULL DEFAULT '',
+  trigger_kind TEXT NOT NULL DEFAULT 'cron',
+  cron_expr TEXT NOT NULL DEFAULT '0 * * * *',
+  webhook_secret TEXT,
+  event_filter_json TEXT NOT NULL DEFAULT '{}',
+  prompt_template TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  max_chain_hops INTEGER NOT NULL DEFAULT 3,
+  last_run_at TEXT,
+  next_run_at TEXT,
+  last_status TEXT,
+  last_ticket_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS am_routine_run (
+  id TEXT PRIMARY KEY,
+  routine_id TEXT NOT NULL,
+  occurrence_id TEXT NOT NULL UNIQUE,
+  trigger_source TEXT NOT NULL,
+  session_id TEXT,
+  ticket_id TEXT,
+  chain_hop INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  payload_summary TEXT,
+  error TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT);
+CREATE INDEX IF NOT EXISTS am_routine_run_routine_idx ON am_routine_run(routine_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS am_browser_profile (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  mode TEXT NOT NULL DEFAULT 'cdp',
+  allowed_bots_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL);
 "#;
 
 /// Settings that travel with a sync. Webhook URLs, tokens and tunnel ids are deliberately absent:
@@ -258,6 +361,8 @@ impl Vault {
         }
         let v = Vault { conn: Mutex::new(conn), threads_dir: threads_dir.to_path_buf() };
         v.seed_providers()?;
+        v.seed_default_bots()?;
+        v.seed_default_browser_profiles()?;
         Ok(v)
     }
 
@@ -397,25 +502,37 @@ impl Vault {
         self.set_setting(&key, if on { "1" } else { "0" })
     }
 
-    /// A fixed agent or a bot that exists in `providers`.
+    /// A fixed agent, a profile in `providers`, or a configured Bot in `am_bot`.
     pub fn is_agent(&self, id: &str) -> bool {
-        config::is_known_agent(id)
-            || self
-                .conn
-                .lock()
-                .unwrap()
-                .query_row("SELECT 1 FROM providers WHERE id = ?1", params![id], |_| Ok(()))
-                .optional()
-                .ok()
-                .flatten()
-                .is_some()
+        if config::is_known_agent(id) {
+            return true;
+        }
+        let c = self.conn.lock().unwrap();
+        let in_prov = c
+            .query_row("SELECT 1 FROM providers WHERE id = ?1", params![id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if in_prov {
+            return true;
+        }
+        c.query_row("SELECT 1 FROM am_bot WHERE id = ?1", params![id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     pub fn agent_name(&self, id: &str) -> String {
-        self.conn
-            .lock()
-            .unwrap()
-            .query_row("SELECT name FROM providers WHERE id = ?1", params![id], |r| r.get::<_, String>(0))
+        let c = self.conn.lock().unwrap();
+        if let Ok(Some(n)) = c
+            .query_row("SELECT name FROM am_bot WHERE id = ?1", params![id], |r| r.get::<_, String>(0))
+            .optional()
+        {
+            return n;
+        }
+        c.query_row("SELECT name FROM providers WHERE id = ?1", params![id], |r| r.get::<_, String>(0))
             .optional()
             .ok()
             .flatten()
@@ -508,6 +625,8 @@ impl Vault {
             )?;
         }
         tx.commit()?;
+        drop(c);
+        let _ = self.seed_default_bots();
         Ok(id)
     }
 
@@ -548,6 +667,7 @@ impl Vault {
         }
         let c = &tx;
         c.execute("DELETE FROM providers WHERE id = ?1", params![id])?;
+        c.execute("DELETE FROM am_bot WHERE id = ?1 AND is_default = 1", params![id])?;
         c.execute("DELETE FROM room_members WHERE provider_id = ?1", params![id])?;
         for key in [
             format!("profile.{id}.since"),
@@ -602,7 +722,822 @@ impl Vault {
             "UPDATE providers SET name = ?2, description = COALESCE(?3, description), registered = 1 WHERE id = ?1",
             params![id, name, desc],
         )?;
+        let _ = self.conn.lock().unwrap().execute(
+            "UPDATE am_bot SET name = ?2, updated_at = ?3 WHERE id = ?1 AND is_default = 1",
+            params![id, name, now()],
+        );
         Ok(())
+    }
+
+    // ---------- bots (persona + primary/fallback + harness + memory) ----------
+
+    pub fn seed_default_bots(&self) -> Result<()> {
+        let provs: Vec<(String, String, String)> = {
+            let c = self.conn.lock().unwrap();
+            let mut st = c.prepare("SELECT id, name, wake_kind FROM providers ORDER BY rowid")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let ts = now();
+        for (id, name, wake_kind) in provs {
+            if self.setting(&format!("bot.dismissed.{id}")).ok().flatten().as_deref() == Some("1") {
+                continue;
+            }
+            let is_remote = wake_kind == "inbox" || wake_kind == "webhook" || is_bot_id(&id) || id == "claude-desktop";
+            let harness = if is_remote {
+                "remote"
+            } else if crate::providers::family_of(&id) == "hermes" {
+                "hermes"
+            } else {
+                "native"
+            };
+            let role = if is_remote { "custom" } else { "coder" };
+            // Only cloud bots (grok*) default read-only; local inbox/CLI agents can execute approved plans
+            let can_edit = i64::from(!is_bot_id(&id));
+            let default_model = self
+                .setting(&format!("model.{id}.execute"))
+                .ok()
+                .flatten()
+                .or_else(|| self.setting(&format!("model.{id}.plan")).ok().flatten());
+            let (pm, pe) = match default_model.as_deref() {
+                Some(raw) => {
+                    let (m, e) = crate::providers::hermes::split_model_effort(raw);
+                    ((!m.is_empty()).then(|| m.to_string()), e.map(String::from))
+                }
+                None => (None, None),
+            };
+            let color = crate::providers::get(&id)
+                .map(|p| p.info().color)
+                .unwrap_or_else(|| "#64748b".to_string());
+            self.conn.lock().unwrap().execute(
+                "INSERT OR IGNORE INTO am_bot(
+                   id, name, avatar, color, role, harness, primary_provider, primary_model, primary_effort,
+                   fallbacks_json, auxiliary_provider, auxiliary_model, can_edit,
+                   allowed_paths_json, denied_commands_json, dos_json, donts_json,
+                   memory_char_limit, is_default, enabled, created_at, updated_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '[]', NULL, NULL, ?10, '[]', '[]', '[]', '[]', ?11, 1, 1, ?12, ?12)",
+                params![
+                    id,
+                    name,
+                    id,
+                    color,
+                    role,
+                    harness,
+                    id,
+                    pm,
+                    pe,
+                    can_edit,
+                    crate::bots::DEFAULT_MEMORY_CHAR_LIMIT as i64,
+                    ts,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn bot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::bots::BotConfig> {
+        let fallbacks_raw: String = r.get(9)?;
+        let allowed_raw: String = r.get(13)?;
+        let denied_raw: String = r.get(14)?;
+        let dos_raw: String = r.get(15)?;
+        let donts_raw: String = r.get(16)?;
+        Ok(crate::bots::BotConfig {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            avatar: r.get(2)?,
+            color: r.get(3)?,
+            role: r.get(4)?,
+            harness: r.get(5)?,
+            primary_provider: r.get(6)?,
+            primary_model: r.get(7)?,
+            primary_effort: r.get(8)?,
+            fallbacks: serde_json::from_str(&fallbacks_raw).unwrap_or_default(),
+            auxiliary_provider: r.get(10)?,
+            auxiliary_model: r.get(11)?,
+            can_edit: r.get::<_, i64>(12)? != 0,
+            allowed_paths: serde_json::from_str(&allowed_raw).unwrap_or_default(),
+            denied_commands: serde_json::from_str(&denied_raw).unwrap_or_default(),
+            dos: serde_json::from_str(&dos_raw).unwrap_or_default(),
+            donts: serde_json::from_str(&donts_raw).unwrap_or_default(),
+            memory_char_limit: r.get::<_, i64>(17)?.max(200) as usize,
+            is_default: r.get::<_, i64>(18)? != 0,
+            enabled: r.get::<_, i64>(19)? != 0,
+            created_at: r.get(20)?,
+            updated_at: r.get(21)?,
+        })
+    }
+
+    pub fn list_bots(&self) -> Result<Vec<crate::bots::BotConfig>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, name, avatar, color, role, harness, primary_provider, primary_model, primary_effort,
+                    fallbacks_json, auxiliary_provider, auxiliary_model, can_edit,
+                    allowed_paths_json, denied_commands_json, dos_json, donts_json,
+                    memory_char_limit, is_default, enabled, created_at, updated_at
+             FROM am_bot
+             ORDER BY is_default DESC, created_at ASC, name ASC",
+        )?;
+        let rows = st.query_map([], Self::bot_from_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_bot(&self, id: &str) -> Result<Option<crate::bots::BotConfig>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, name, avatar, color, role, harness, primary_provider, primary_model, primary_effort,
+                    fallbacks_json, auxiliary_provider, auxiliary_model, can_edit,
+                    allowed_paths_json, denied_commands_json, dos_json, donts_json,
+                    memory_char_limit, is_default, enabled, created_at, updated_at
+             FROM am_bot WHERE id = ?1",
+            params![id],
+            Self::bot_from_row,
+        )
+        .optional()?)
+    }
+
+    /// Resolve a Bot by `id` (or case-insensitive `name`), synthesizing a transient config from
+    /// `providers` if an old id hasn't been seeded yet.
+    pub fn resolve_bot(&self, id_or_name: &str) -> Result<Option<crate::bots::BotConfig>> {
+        if let Some(b) = self.get_bot(id_or_name)? {
+            return Ok(Some(b));
+        }
+        let c = self.conn.lock().unwrap();
+        let by_name = c
+            .query_row(
+                "SELECT id, name, avatar, color, role, harness, primary_provider, primary_model, primary_effort,
+                        fallbacks_json, auxiliary_provider, auxiliary_model, can_edit,
+                        allowed_paths_json, denied_commands_json, dos_json, donts_json,
+                        memory_char_limit, is_default, enabled, created_at, updated_at
+                 FROM am_bot WHERE lower(name) = lower(?1) LIMIT 1",
+                params![id_or_name.trim()],
+                Self::bot_from_row,
+            )
+            .optional()?;
+        Ok(by_name)
+    }
+
+    pub fn create_bot(&self, payload: &Value) -> Result<crate::bots::BotConfig> {
+        let name = payload["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("bot name is required"))?;
+        if name.chars().count() > 60 {
+            anyhow::bail!("bot name must be 1-60 characters");
+        }
+        let primary_provider = payload["primaryProvider"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("primaryProvider is required"))?;
+        let base_slug = config::slug(name);
+        let slug = if base_slug.is_empty() { "custom".to_string() } else { base_slug };
+        let mut id = format!("bot:{slug}");
+        {
+            let c = self.conn.lock().unwrap();
+            let mut n = 2;
+            while c.query_row("SELECT 1 FROM am_bot WHERE id = ?1", params![id], |_| Ok(())).optional()?.is_some() {
+                id = format!("bot:{slug}-{n}");
+                n += 1;
+            }
+        }
+        let role = payload["role"].as_str().unwrap_or("coder").trim();
+        let role = if matches!(role, "coder" | "reviewer" | "researcher" | "architect" | "custom") {
+            role
+        } else {
+            "custom"
+        };
+        let harness = payload["harness"].as_str().unwrap_or("native").trim();
+        let harness = if matches!(harness, "native" | "hermes" | "remote") {
+            harness
+        } else {
+            "native"
+        };
+        let can_edit = payload["canEdit"]
+            .as_bool()
+            .unwrap_or_else(|| crate::bots::role_default_can_edit(role));
+        let avatar = payload["avatar"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(primary_provider);
+        let color = payload["color"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| crate::providers::get(primary_provider).map(|p| p.info().color))
+            .unwrap_or_else(|| "#3b82f6".to_string());
+        let primary_model = payload["primaryModel"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let primary_effort = payload["primaryEffort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let fallbacks: Vec<crate::bots::BotModelSlot> = serde_json::from_value(payload["fallbacks"].clone()).unwrap_or_default();
+        let auxiliary_provider = payload["auxiliaryProvider"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let auxiliary_model = payload["auxiliaryModel"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let allowed_paths: Vec<String> = serde_json::from_value(payload["allowedPaths"].clone()).unwrap_or_default();
+        let denied_commands: Vec<String> = serde_json::from_value(payload["deniedCommands"].clone()).unwrap_or_default();
+        let dos: Vec<String> = serde_json::from_value(payload["dos"].clone()).unwrap_or_default();
+        let donts: Vec<String> = serde_json::from_value(payload["donts"].clone()).unwrap_or_default();
+        let memory_char_limit = payload["memoryCharLimit"]
+            .as_u64()
+            .map(|n| n.clamp(200, 20000) as i64)
+            .unwrap_or(crate::bots::DEFAULT_MEMORY_CHAR_LIMIT as i64);
+        let ts = now();
+
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO am_bot(
+               id, name, avatar, color, role, harness, primary_provider, primary_model, primary_effort,
+               fallbacks_json, auxiliary_provider, auxiliary_model, can_edit,
+               allowed_paths_json, denied_commands_json, dos_json, donts_json,
+               memory_char_limit, is_default, enabled, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,1,?19,?19)",
+            params![
+                id,
+                name,
+                avatar,
+                color,
+                role,
+                harness,
+                primary_provider,
+                primary_model,
+                primary_effort,
+                serde_json::to_string(&fallbacks)?,
+                auxiliary_provider,
+                auxiliary_model,
+                i64::from(can_edit),
+                serde_json::to_string(&allowed_paths)?,
+                serde_json::to_string(&denied_commands)?,
+                serde_json::to_string(&dos)?,
+                serde_json::to_string(&donts)?,
+                memory_char_limit,
+                ts,
+            ],
+        )?;
+        let bot = self.get_bot(&id)?.ok_or_else(|| anyhow::anyhow!("created bot missing"))?;
+        let _ = crate::bots::ensure_bot_files(&bot);
+        if let Some(soul) = payload["soulMd"].as_str() {
+            let _ = crate::bots::save_bot_files(self, &bot, Some(soul), None, None);
+        }
+        if let Some(mem) = payload["memoryMd"].as_str() {
+            let _ = crate::bots::save_bot_files(self, &bot, None, None, Some(mem));
+        }
+        Ok(bot)
+    }
+
+    pub fn update_bot(&self, id: &str, patch: &Value) -> Result<crate::bots::BotConfig> {
+        let cur = self.get_bot(id)?.ok_or_else(|| anyhow::anyhow!("unknown bot '{id}'"))?;
+        let name = patch["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.name).to_string();
+        let avatar = if patch.get("avatar").is_some() {
+            patch["avatar"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+        } else {
+            cur.avatar.clone()
+        };
+        let color = if patch.get("color").is_some() {
+            patch["color"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+        } else {
+            cur.color.clone()
+        };
+        let role = patch["role"].as_str().map(str::trim).filter(|s| matches!(*s, "coder" | "reviewer" | "researcher" | "architect" | "custom")).unwrap_or(&cur.role).to_string();
+        let harness = patch["harness"].as_str().map(str::trim).filter(|s| matches!(*s, "native" | "hermes" | "remote")).unwrap_or(&cur.harness).to_string();
+        let primary_provider = patch["primaryProvider"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.primary_provider).to_string();
+        let primary_model = if patch.get("primaryModel").is_some() {
+            patch["primaryModel"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+        } else {
+            cur.primary_model.clone()
+        };
+        let primary_effort = if patch.get("primaryEffort").is_some() {
+            patch["primaryEffort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+        } else {
+            cur.primary_effort.clone()
+        };
+        let fallbacks: Vec<crate::bots::BotModelSlot> = if patch.get("fallbacks").is_some() {
+            serde_json::from_value(patch["fallbacks"].clone()).unwrap_or(cur.fallbacks.clone())
+        } else {
+            cur.fallbacks.clone()
+        };
+        let auxiliary_provider = if patch.get("auxiliaryProvider").is_some() {
+            patch["auxiliaryProvider"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+        } else {
+            cur.auxiliary_provider.clone()
+        };
+        let auxiliary_model = if patch.get("auxiliaryModel").is_some() {
+            patch["auxiliaryModel"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+        } else {
+            cur.auxiliary_model.clone()
+        };
+        let can_edit = patch["canEdit"].as_bool().unwrap_or(cur.can_edit);
+        let allowed_paths: Vec<String> = if patch.get("allowedPaths").is_some() {
+            serde_json::from_value(patch["allowedPaths"].clone()).unwrap_or(cur.allowed_paths.clone())
+        } else {
+            cur.allowed_paths.clone()
+        };
+        let denied_commands: Vec<String> = if patch.get("deniedCommands").is_some() {
+            serde_json::from_value(patch["deniedCommands"].clone()).unwrap_or(cur.denied_commands.clone())
+        } else {
+            cur.denied_commands.clone()
+        };
+        let dos: Vec<String> = if patch.get("dos").is_some() {
+            serde_json::from_value(patch["dos"].clone()).unwrap_or(cur.dos.clone())
+        } else {
+            cur.dos.clone()
+        };
+        let donts: Vec<String> = if patch.get("donts").is_some() {
+            serde_json::from_value(patch["donts"].clone()).unwrap_or(cur.donts.clone())
+        } else {
+            cur.donts.clone()
+        };
+        let memory_char_limit = patch["memoryCharLimit"]
+            .as_u64()
+            .map(|n| n.clamp(200, 20000) as usize)
+            .unwrap_or(cur.memory_char_limit);
+        let enabled = patch["enabled"].as_bool().unwrap_or(cur.enabled);
+        let ts = now();
+
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_bot SET
+               name = ?2, avatar = ?3, color = ?4, role = ?5, harness = ?6,
+               primary_provider = ?7, primary_model = ?8, primary_effort = ?9,
+               fallbacks_json = ?10, auxiliary_provider = ?11, auxiliary_model = ?12,
+               can_edit = ?13, allowed_paths_json = ?14, denied_commands_json = ?15,
+               dos_json = ?16, donts_json = ?17, memory_char_limit = ?18, enabled = ?19, updated_at = ?20
+             WHERE id = ?1",
+            params![
+                id,
+                name,
+                avatar,
+                color,
+                role,
+                harness,
+                primary_provider,
+                primary_model,
+                primary_effort,
+                serde_json::to_string(&fallbacks)?,
+                auxiliary_provider,
+                auxiliary_model,
+                i64::from(can_edit),
+                serde_json::to_string(&allowed_paths)?,
+                serde_json::to_string(&denied_commands)?,
+                serde_json::to_string(&dos)?,
+                serde_json::to_string(&donts)?,
+                memory_char_limit as i64,
+                i64::from(enabled),
+                ts,
+            ],
+        )?;
+        let updated = self.get_bot(id)?.ok_or_else(|| anyhow::anyhow!("updated bot vanished"))?;
+        if patch.get("dos").is_some()
+            || patch.get("donts").is_some()
+            || patch.get("allowedPaths").is_some()
+            || patch.get("deniedCommands").is_some()
+            || patch.get("canEdit").is_some()
+            || patch.get("role").is_some()
+        {
+            let rules = crate::bots::render_rules_md(&updated);
+            let _ = crate::bots::save_bot_files(self, &updated, None, Some(&rules), None);
+        }
+        Ok(updated)
+    }
+
+    pub fn delete_bot(&self, id: &str) -> Result<bool> {
+        let cur = self.get_bot(id)?;
+        let n = {
+            let c = self.conn.lock().unwrap();
+            let n = c.execute("DELETE FROM am_bot WHERE id = ?1", params![id])?;
+            if n > 0 {
+                let _ = c.execute("DELETE FROM room_members WHERE provider_id = ?1", params![id]);
+                let _ = c.execute("DELETE FROM am_agent_memory WHERE agent = ?1", params![id]);
+                if cur.as_ref().is_some_and(|b| b.is_default) {
+                    let _ = c.execute(
+                        "INSERT OR REPLACE INTO settings(key, value) VALUES(?1, '1')",
+                        params![format!("bot.dismissed.{id}")],
+                    );
+                }
+            }
+            n
+        };
+        if n > 0 {
+            let dir = crate::bots::bot_dir(id);
+            if dir.starts_with(crate::bots::bots_root()) && dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(n > 0)
+    }
+
+    pub fn duplicate_bot(&self, id: &str, new_name: Option<&str>) -> Result<crate::bots::BotConfig> {
+        let src = self.get_bot(id)?.ok_or_else(|| anyhow::anyhow!("unknown bot '{id}'"))?;
+        let src_files = crate::bots::ensure_bot_files(&src)?;
+        let name = new_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} Copy", src.name));
+        let payload = json!({
+            "name": name,
+            "avatar": src.avatar,
+            "color": src.color,
+            "role": src.role,
+            "harness": src.harness,
+            "primaryProvider": src.primary_provider,
+            "primaryModel": src.primary_model,
+            "primaryEffort": src.primary_effort,
+            "fallbacks": src.fallbacks,
+            "auxiliaryProvider": src.auxiliary_provider,
+            "auxiliaryModel": src.auxiliary_model,
+            "canEdit": src.can_edit,
+            "allowedPaths": src.allowed_paths,
+            "deniedCommands": src.denied_commands,
+            "dos": src.dos,
+            "donts": src.donts,
+            "memoryCharLimit": src.memory_char_limit,
+            "soulMd": src_files.soul_md,
+            "memoryMd": src_files.memory_md,
+        });
+        let created = self.create_bot(&payload)?;
+        let _ = crate::bots::save_bot_files(self, &created, Some(&src_files.soul_md), Some(&src_files.rules_md), Some(&src_files.memory_md));
+        Ok(created)
+    }
+
+    // ---------- 24/7 routines & durable occurrences ----------
+
+    fn routine_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::routines::Routine> {
+        let ef_raw: String = r.get(8)?;
+        let event_filter: Value = serde_json::from_str(&ef_raw).unwrap_or_else(|_| json!({}));
+        Ok(crate::routines::Routine {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            bot_id: r.get(2)?,
+            room_id: r.get(3)?,
+            session_topic: r.get(4)?,
+            trigger_kind: r.get(5)?,
+            cron_expr: r.get(6)?,
+            webhook_secret: r.get(7)?,
+            event_filter,
+            prompt_template: r.get(9)?,
+            enabled: r.get::<_, i64>(10)? != 0,
+            max_chain_hops: r.get(11)?,
+            last_run_at: r.get(12)?,
+            next_run_at: r.get(13)?,
+            last_status: r.get(14)?,
+            last_ticket_id: r.get(15)?,
+            created_at: r.get(16)?,
+            updated_at: r.get(17)?,
+        })
+    }
+
+    fn routine_run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::routines::RoutineRun> {
+        Ok(crate::routines::RoutineRun {
+            id: r.get(0)?,
+            routine_id: r.get(1)?,
+            occurrence_id: r.get(2)?,
+            trigger_source: r.get(3)?,
+            session_id: r.get(4)?,
+            ticket_id: r.get(5)?,
+            chain_hop: r.get(6)?,
+            status: r.get(7)?,
+            payload_summary: r.get(8)?,
+            error: r.get(9)?,
+            started_at: r.get(10)?,
+            finished_at: r.get(11)?,
+        })
+    }
+
+    pub fn list_routines(&self, bot_id: Option<&str>) -> Result<Vec<crate::routines::Routine>> {
+        let c = self.conn.lock().unwrap();
+        let sql_all = "SELECT id, name, bot_id, room_id, session_topic, trigger_kind, cron_expr, webhook_secret,
+                              event_filter_json, prompt_template, enabled, max_chain_hops,
+                              last_run_at, next_run_at, last_status, last_ticket_id, created_at, updated_at
+                       FROM am_routine ORDER BY created_at DESC";
+        let sql_bot = "SELECT id, name, bot_id, room_id, session_topic, trigger_kind, cron_expr, webhook_secret,
+                              event_filter_json, prompt_template, enabled, max_chain_hops,
+                              last_run_at, next_run_at, last_status, last_ticket_id, created_at, updated_at
+                       FROM am_routine WHERE bot_id = ?1 ORDER BY created_at DESC";
+        if let Some(b) = bot_id {
+            let mut st = c.prepare(sql_bot)?;
+            let rows = st.query_map(params![b], Self::routine_from_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        } else {
+            let mut st = c.prepare(sql_all)?;
+            let rows = st.query_map([], Self::routine_from_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn get_routine(&self, id: &str) -> Result<Option<crate::routines::Routine>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, name, bot_id, room_id, session_topic, trigger_kind, cron_expr, webhook_secret,
+                    event_filter_json, prompt_template, enabled, max_chain_hops,
+                    last_run_at, next_run_at, last_status, last_ticket_id, created_at, updated_at
+             FROM am_routine WHERE id = ?1",
+            params![id],
+            Self::routine_from_row,
+        )
+        .optional()?)
+    }
+
+    pub fn create_routine(&self, payload: &Value) -> Result<crate::routines::Routine> {
+        let name = payload["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("routine name is required"))?;
+        let bot_id = payload["botId"].as_str().or_else(|| payload["bot_id"].as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("botId is required"))?;
+        let room_id = payload["roomId"].as_str().or_else(|| payload["room_id"].as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("roomId is required"))?;
+        let prompt_template = payload["promptTemplate"].as_str().or_else(|| payload["prompt_template"].as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("promptTemplate is required"))?;
+        let trigger_kind = payload["triggerKind"].as_str().or_else(|| payload["trigger_kind"].as_str()).unwrap_or("cron").trim();
+        if !matches!(trigger_kind, "cron" | "webhook" | "event") {
+            anyhow::bail!("triggerKind must be cron, webhook, or event");
+        }
+        let cron_expr = payload["cronExpr"].as_str().or_else(|| payload["cron_expr"].as_str()).unwrap_or("0 * * * *").trim();
+        let next_run_at = if trigger_kind == "cron" {
+            let next_dt = crate::routines::next_cron_utc(cron_expr, Utc::now())?;
+            Some(next_dt.to_rfc3339())
+        } else {
+            None
+        };
+        let webhook_secret = if trigger_kind == "webhook" {
+            Some(format!("whsec_{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]))
+        } else {
+            None
+        };
+        let session_topic = payload["sessionTopic"].as_str().or_else(|| payload["session_topic"].as_str()).unwrap_or("").trim();
+        let event_filter = payload.get("eventFilter").or_else(|| payload.get("event_filter")).cloned().unwrap_or_else(|| json!({}));
+        let enabled = payload["enabled"].as_bool().unwrap_or(true);
+        let max_chain_hops = payload["maxChainHops"].as_i64().unwrap_or(crate::routines::MAX_CHAIN_HOPS).clamp(1, crate::routines::MAX_CHAIN_HOPS);
+        let id = new_id("rtn");
+        let ts = now();
+
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO am_routine(
+               id, name, bot_id, room_id, session_topic, trigger_kind, cron_expr, webhook_secret,
+               event_filter_json, prompt_template, enabled, max_chain_hops, next_run_at, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+            params![
+                id, name, bot_id, room_id, session_topic, trigger_kind, cron_expr, webhook_secret,
+                serde_json::to_string(&event_filter)?, prompt_template, i64::from(enabled), max_chain_hops, next_run_at, ts
+            ],
+        )?;
+        self.get_routine(&id)?.ok_or_else(|| anyhow::anyhow!("routine insert vanished"))
+    }
+
+    pub fn update_routine(&self, id: &str, patch: &Value) -> Result<crate::routines::Routine> {
+        let cur = self.get_routine(id)?.ok_or_else(|| anyhow::anyhow!("unknown routine '{id}'"))?;
+        let name = patch["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.name).to_string();
+        let bot_id = patch["botId"].as_str().or_else(|| patch["bot_id"].as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.bot_id).to_string();
+        let room_id = patch["roomId"].as_str().or_else(|| patch["room_id"].as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.room_id).to_string();
+        let session_topic = patch["sessionTopic"].as_str().or_else(|| patch["session_topic"].as_str()).map(|s| s.trim().to_string()).unwrap_or_else(|| cur.session_topic.clone());
+        let trigger_kind = patch["triggerKind"].as_str().or_else(|| patch["trigger_kind"].as_str()).filter(|s| matches!(*s, "cron" | "webhook" | "event")).unwrap_or(&cur.trigger_kind).to_string();
+        let cron_expr = patch["cronExpr"].as_str().or_else(|| patch["cron_expr"].as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.cron_expr).to_string();
+        let prompt_template = patch["promptTemplate"].as_str().or_else(|| patch["prompt_template"].as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.prompt_template).to_string();
+        let enabled = patch["enabled"].as_bool().unwrap_or(cur.enabled);
+        let event_filter = patch.get("eventFilter").or_else(|| patch.get("event_filter")).cloned().unwrap_or(cur.event_filter.clone());
+        let max_chain_hops = patch["maxChainHops"].as_i64().unwrap_or(cur.max_chain_hops).clamp(1, crate::routines::MAX_CHAIN_HOPS);
+
+        let webhook_secret = if trigger_kind == "webhook" {
+            cur.webhook_secret.clone().or_else(|| Some(format!("whsec_{}", uuid::Uuid::new_v4().simple())))
+        } else {
+            cur.webhook_secret.clone()
+        };
+        let next_run_at = if trigger_kind == "cron" && (cron_expr != cur.cron_expr || cur.trigger_kind != "cron" || cur.next_run_at.is_none()) {
+            Some(crate::routines::next_cron_utc(&cron_expr, Utc::now())?.to_rfc3339())
+        } else {
+            cur.next_run_at.clone()
+        };
+        let ts = now();
+
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_routine SET
+               name = ?2, bot_id = ?3, room_id = ?4, session_topic = ?5, trigger_kind = ?6,
+               cron_expr = ?7, webhook_secret = ?8, event_filter_json = ?9, prompt_template = ?10,
+               enabled = ?11, max_chain_hops = ?12, next_run_at = ?13, updated_at = ?14
+             WHERE id = ?1",
+            params![
+                id, name, bot_id, room_id, session_topic, trigger_kind, cron_expr, webhook_secret,
+                serde_json::to_string(&event_filter)?, prompt_template, i64::from(enabled), max_chain_hops, next_run_at, ts
+            ],
+        )?;
+        self.get_routine(id)?.ok_or_else(|| anyhow::anyhow!("routine update vanished"))
+    }
+
+    pub fn delete_routine(&self, id: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM am_routine WHERE id = ?1", params![id])?;
+        let _ = c.execute("DELETE FROM am_routine_run WHERE routine_id = ?1", params![id]);
+        Ok(n > 0)
+    }
+
+    pub fn set_routine_next_run(&self, id: &str, next_run_at: &str, last_run_at: Option<&str>) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE am_routine SET next_run_at = ?2, last_run_at = COALESCE(?3, last_run_at), updated_at = ?4 WHERE id = ?1",
+            params![id, next_run_at, last_run_at, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_routine_dispatched(&self, id: &str, ticket_id: &str, status: &str) -> Result<()> {
+        let ts = now();
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_routine SET last_run_at = ?2, last_ticket_id = ?3, last_status = ?4, updated_at = ?2 WHERE id = ?1",
+            params![id, ts, ticket_id, status],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_routine_status(&self, id: &str, status: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_routine SET last_status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, status, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn claim_routine_occurrence(
+        &self,
+        routine_id: &str,
+        occurrence_id: &str,
+        trigger_source: &str,
+        chain_hop: i64,
+        payload_summary: Option<&str>,
+    ) -> Result<Option<crate::routines::RoutineRun>> {
+        let id = new_id("rrun");
+        let ts = now();
+        let c = self.conn.lock().unwrap();
+        let inserted = c.execute(
+            "INSERT OR IGNORE INTO am_routine_run(
+               id, routine_id, occurrence_id, trigger_source, chain_hop, status, payload_summary, started_at
+             ) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7)",
+            params![id, routine_id, occurrence_id, trigger_source, chain_hop, payload_summary, ts],
+        )?;
+        if inserted == 0 {
+            return Ok(None);
+        }
+        Ok(c.query_row(
+            "SELECT id, routine_id, occurrence_id, trigger_source, session_id, ticket_id, chain_hop, status, payload_summary, error, started_at, finished_at
+             FROM am_routine_run WHERE id = ?1",
+            params![id],
+            Self::routine_run_from_row,
+        )
+        .optional()?)
+    }
+
+    pub fn attach_routine_run_ticket(&self, run_id: &str, ticket_id: &str, session_id: Option<&str>) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_routine_run SET ticket_id = ?2, session_id = ?3, status = 'running' WHERE id = ?1",
+            params![run_id, ticket_id, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_routine_run(&self, run_id: &str, status: &str, error: Option<&str>) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_routine_run SET status = ?2, error = ?3, finished_at = ?4 WHERE id = ?1",
+            params![run_id, status, error, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn routine_run_by_ticket(&self, ticket_id: &str) -> Result<Option<crate::routines::RoutineRun>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, routine_id, occurrence_id, trigger_source, session_id, ticket_id, chain_hop, status, payload_summary, error, started_at, finished_at
+             FROM am_routine_run WHERE ticket_id = ?1 LIMIT 1",
+            params![ticket_id],
+            Self::routine_run_from_row,
+        )
+        .optional()?)
+    }
+
+    pub fn active_routine_runs(&self) -> Result<Vec<crate::routines::RoutineRun>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, routine_id, occurrence_id, trigger_source, session_id, ticket_id, chain_hop, status, payload_summary, error, started_at, finished_at
+             FROM am_routine_run WHERE status IN ('pending', 'running') ORDER BY started_at ASC",
+        )?;
+        let rows = st.query_map([], Self::routine_run_from_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_routine_runs(&self, routine_id: Option<&str>, limit: usize) -> Result<Vec<crate::routines::RoutineRun>> {
+        let c = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 200) as i64;
+        if let Some(rid) = routine_id {
+            let mut st = c.prepare(
+                "SELECT id, routine_id, occurrence_id, trigger_source, session_id, ticket_id, chain_hop, status, payload_summary, error, started_at, finished_at
+                 FROM am_routine_run WHERE routine_id = ?1 ORDER BY started_at DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![rid, lim], Self::routine_run_from_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        } else {
+            let mut st = c.prepare(
+                "SELECT id, routine_id, occurrence_id, trigger_source, session_id, ticket_id, chain_hop, status, payload_summary, error, started_at, finished_at
+                 FROM am_routine_run ORDER BY started_at DESC LIMIT ?1",
+            )?;
+            let rows = st.query_map(params![lim], Self::routine_run_from_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }
+    }
+
+    // ---------- named browser profiles ----------
+
+    pub fn seed_default_browser_profiles(&self) -> Result<()> {
+        let count: i64 = self.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM am_browser_profile", [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(());
+        }
+        let ts = now();
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR IGNORE INTO am_browser_profile(id, name, slug, mode, allowed_bots_json, created_at, updated_at)
+             VALUES('bp_research', 'Research', 'research', 'cdp', '[\"*\"]', ?1, ?1)",
+            params![ts],
+        )?;
+        c.execute(
+            "INSERT OR IGNORE INTO am_browser_profile(id, name, slug, mode, allowed_bots_json, created_at, updated_at)
+             VALUES('bp_work', 'Work & Logins', 'work-logins', 'stealth', '[]', ?1, ?1)",
+            params![ts],
+        )?;
+        Ok(())
+    }
+
+    fn browser_profile_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::browser::BrowserProfile> {
+        let bots_raw: String = r.get(4)?;
+        let allowed_bots: Vec<String> = serde_json::from_str(&bots_raw).unwrap_or_default();
+        Ok(crate::browser::BrowserProfile {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            slug: r.get(2)?,
+            mode: r.get(3)?,
+            allowed_bots,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+        })
+    }
+
+    pub fn list_browser_profiles(&self) -> Result<Vec<crate::browser::BrowserProfile>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, name, slug, mode, allowed_bots_json, created_at, updated_at
+             FROM am_browser_profile ORDER BY created_at ASC, name ASC",
+        )?;
+        let rows = st.query_map([], Self::browser_profile_from_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_browser_profile(&self, id_or_name: &str) -> Result<Option<crate::browser::BrowserProfile>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, name, slug, mode, allowed_bots_json, created_at, updated_at
+             FROM am_browser_profile WHERE id = ?1 OR slug = ?1 OR lower(name) = lower(?1) LIMIT 1",
+            params![id_or_name.trim()],
+            Self::browser_profile_from_row,
+        )
+        .optional()?)
+    }
+
+    pub fn create_browser_profile(&self, payload: &Value) -> Result<crate::browser::BrowserProfile> {
+        let name = payload["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("profile name is required"))?;
+        let base = slugify_name(name);
+        let mut slug = base.clone();
+        {
+            let c = self.conn.lock().unwrap();
+            let mut n = 2;
+            while c.query_row("SELECT 1 FROM am_browser_profile WHERE slug = ?1", params![slug], |_| Ok(())).optional()?.is_some() {
+                slug = format!("{base}-{n}");
+                n += 1;
+            }
+        }
+        let mode = payload["mode"].as_str().filter(|s| matches!(*s, "cdp" | "stealth")).unwrap_or("cdp");
+        let allowed_bots: Vec<String> = payload
+            .get("allowedBots")
+            .or_else(|| payload.get("allowed_bots"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let id = format!("bp_{}", slug.replace('-', "_"));
+        let ts = now();
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO am_browser_profile(id, name, slug, mode, allowed_bots_json, created_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![id, name, slug, mode, serde_json::to_string(&allowed_bots)?, ts],
+        )?;
+        self.get_browser_profile(&id)?.ok_or_else(|| anyhow::anyhow!("browser profile vanished"))
+    }
+
+    pub fn update_browser_profile(&self, id: &str, patch: &Value) -> Result<crate::browser::BrowserProfile> {
+        let cur = self.get_browser_profile(id)?.ok_or_else(|| anyhow::anyhow!("unknown browser profile '{id}'"))?;
+        let name = patch["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.name).to_string();
+        let mode = patch["mode"].as_str().filter(|s| matches!(*s, "cdp" | "stealth")).unwrap_or(&cur.mode).to_string();
+        let allowed_bots: Vec<String> = patch
+            .get("allowedBots")
+            .or_else(|| patch.get("allowed_bots"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(cur.allowed_bots);
+        self.conn.lock().unwrap().execute(
+            "UPDATE am_browser_profile SET name = ?2, mode = ?3, allowed_bots_json = ?4, updated_at = ?5 WHERE id = ?1",
+            params![cur.id, name, mode, serde_json::to_string(&allowed_bots)?, now()],
+        )?;
+        self.get_browser_profile(&cur.id)?.ok_or_else(|| anyhow::anyhow!("browser profile vanished"))
+    }
+
+    pub fn delete_browser_profile(&self, id: &str) -> Result<bool> {
+        let cur = self.get_browser_profile(id)?;
+        let n = self.conn.lock().unwrap().execute("DELETE FROM am_browser_profile WHERE id = ?1", params![id])?;
+        if let Some(p) = cur {
+            let _ = std::fs::remove_dir_all(crate::browser::profile_dir(&p.slug));
+        }
+        Ok(n > 0)
     }
 
     // ---------- rooms / sessions ----------
@@ -660,6 +1595,24 @@ impl Vault {
             params![room, agent],
         )?;
         Ok(())
+    }
+
+    pub fn find_session_by_topic(&self, room: &str, title_or_topic: &str) -> Result<Option<String>> {
+        let want = topic_key(title_or_topic);
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id, title, topic FROM sessions WHERE room_id = ?1 ORDER BY started_at DESC")?;
+        let mut rows = st.query(params![room])?;
+        while let Some(r) = rows.next()? {
+            let sid: String = r.get(0)?;
+            let title: String = r.get(1)?;
+            let topic: Option<String> = r.get(2)?;
+            if title.eq_ignore_ascii_case(title_or_topic.trim())
+                || (!want.is_empty() && topic.as_deref() == Some(want.as_str()))
+            {
+                return Ok(Some(sid));
+            }
+        }
+        Ok(None)
     }
 
     /// A new session. A non-empty `title` names it (and, as a topic, routes later questions on the
@@ -1247,34 +2200,60 @@ impl Vault {
         ticket: Option<&str>,
         model: Option<&str>,
     ) -> Result<Value> {
+        self.add_message_with_meta(session, room, sender, recipient, kind, text, code, ticket, model, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_message_with_meta(
+        &self,
+        session: &str,
+        room: &str,
+        sender: &str,
+        recipient: Option<&str>,
+        kind: &str,
+        text: &str,
+        code: Option<&str>,
+        ticket: Option<&str>,
+        model: Option<&str>,
+        fallback_meta: Option<&Value>,
+    ) -> Result<Value> {
         let id = new_id("m");
         let ts = now();
         let m = model.map(str::trim).filter(|s| !s.is_empty());
+        let fm_str = fallback_meta.filter(|v| !v.is_null()).map(|v| v.to_string());
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT INTO messages(id, session_id, room_id, sender, recipient, kind, text, code, ticket_id, model, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![id, session, room, sender, recipient, kind, text, code, ticket, m, ts],
+            "INSERT INTO messages(id, session_id, room_id, sender, recipient, kind, text, code, ticket_id, model, fallback_meta, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![id, session, room, sender, recipient, kind, text, code, ticket, m, fm_str, ts],
         )?;
         c.execute("UPDATE rooms SET updated_at = ?2 WHERE id = ?1", params![room, ts])?;
-        Ok(json!({"id": id, "sessionId": session, "roomId": room, "sender": sender, "recipient": recipient,
-                  "type": kind, "text": text, "codeBlock": code, "ticketId": ticket, "model": m, "createdAt": ts}))
+        let mut obj = json!({"id": id, "sessionId": session, "roomId": room, "sender": sender, "recipient": recipient,
+                  "type": kind, "text": text, "codeBlock": code, "ticketId": ticket, "model": m, "createdAt": ts});
+        if let Some(fm) = fallback_meta.filter(|v| !v.is_null()) {
+            obj["fallbackMeta"] = fm.clone();
+        }
+        Ok(obj)
     }
 
     pub fn messages(&self, session: &str) -> Result<Vec<Value>> {
         let ui_by_msg = self.get_ui_states_for_session(session).unwrap_or_default();
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT id, sender, recipient, kind, text, code, ticket_id, model, created_at FROM messages WHERE session_id = ?1 ORDER BY created_at, rowid",
+            "SELECT id, sender, recipient, kind, text, code, ticket_id, model, fallback_meta, created_at FROM messages WHERE session_id = ?1 ORDER BY created_at, rowid",
         )?;
         let rows = st.query_map(params![session], |r| {
             let id: String = r.get(0)?;
             let ui_states = ui_by_msg.get(&id).cloned();
+            let fm_raw: Option<String> = r.get(8)?;
             let mut obj = json!({"id": id, "sender": r.get::<_, String>(1)?,
                       "recipient": r.get::<_, Option<String>>(2)?, "type": r.get::<_, String>(3)?,
                       "text": r.get::<_, String>(4)?, "codeBlock": r.get::<_, Option<String>>(5)?,
                       "ticketId": r.get::<_, Option<String>>(6)?, "model": r.get::<_, Option<String>>(7)?,
-                      "createdAt": r.get::<_, String>(8)?});
+                      "createdAt": r.get::<_, String>(9)?});
+            if let Some(fm) = fm_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                obj["fallbackMeta"] = fm;
+            }
             if let Some(u) = ui_states {
                 obj["uiStates"] = u;
             }
@@ -1547,6 +2526,7 @@ impl Vault {
     ) -> Result<()> {
         let ts = now();
         let approved_at = matches!(state, "approved_worktree" | "approved_inplace").then(|| ts.clone());
+        let wt = if state == "approved_inplace" { None } else { worktree_path };
         self.conn.lock().unwrap().execute(
             "INSERT INTO am_approval(session_id, state, plan_hash, approved_ticket, worktree_path, approved_by, approved_at, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -1554,18 +2534,18 @@ impl Vault {
                state = excluded.state,
                plan_hash = COALESCE(excluded.plan_hash, am_approval.plan_hash),
                approved_ticket = COALESCE(excluded.approved_ticket, am_approval.approved_ticket),
-               worktree_path = COALESCE(excluded.worktree_path, am_approval.worktree_path),
+               worktree_path = CASE WHEN excluded.state IN ('approved_inplace', 'plan_only') THEN NULL ELSE COALESCE(excluded.worktree_path, am_approval.worktree_path) END,
                approved_by = COALESCE(excluded.approved_by, am_approval.approved_by),
                approved_at = COALESCE(excluded.approved_at, am_approval.approved_at),
                updated_at = excluded.updated_at",
-            params![session_id, state, plan_hash, approved_ticket, worktree_path, approved_by, approved_at, ts],
+            params![session_id, state, plan_hash, approved_ticket, wt, approved_by, approved_at, ts],
         )?;
         Ok(())
     }
 
     pub fn revert_approval_to_plan(&self, session_id: &str) -> Result<()> {
         self.conn.lock().unwrap().execute(
-            "UPDATE am_approval SET state = 'plan_only', approved_ticket = NULL, updated_at = ?2 WHERE session_id = ?1",
+            "UPDATE am_approval SET state = 'plan_only', approved_ticket = NULL, worktree_path = NULL, updated_at = ?2 WHERE session_id = ?1",
             params![session_id, now()],
         )?;
         Ok(())
@@ -1887,6 +2867,22 @@ impl Vault {
             |r| r.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    pub fn plans_for_ticket(&self, ticket_id: &str) -> Result<Vec<Value>> {
+        let ids: Vec<String> = {
+            let c = self.conn.lock().unwrap();
+            let mut stmt = c.prepare("SELECT id FROM am_plan WHERE active_ticket_id = ?1 ORDER BY updated_at DESC")?;
+            let rows = stmt.query_map(params![ticket_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(p) = self.get_plan(&id)? {
+                out.push(p);
+            }
+        }
+        Ok(out)
     }
 
     pub fn session_has_bot(&self, session_id: &str) -> Result<bool> {
@@ -3877,6 +4873,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         .collect::<std::result::Result<_, _>>()?;
     if !mcols.iter().any(|c| c == "model") {
         conn.execute("ALTER TABLE messages ADD COLUMN model TEXT", [])?;
+    }
+    if !mcols.iter().any(|c| c == "fallback_meta") {
+        conn.execute("ALTER TABLE messages ADD COLUMN fallback_meta TEXT", [])?;
     }
     let ncols: Vec<String> = conn
         .prepare("PRAGMA table_info(notices)")?

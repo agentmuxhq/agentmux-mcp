@@ -75,7 +75,20 @@ enum Cmd {
         keep_configs: bool,
     },
     /// Run the daemon in the foreground (this is what the login service runs).
-    Daemon,
+    Daemon {
+        /// Serve the embedded MeshBot Web UI on the gateway HTTP port.
+        #[arg(long)]
+        web: bool,
+        /// Bind 0.0.0.0 instead of 127.0.0.1 (for VPS/Docker deployments behind a reverse proxy or tunnel).
+        #[arg(long)]
+        bind_all: bool,
+    },
+    /// Show or rotate the Browser Owner Session token used to unlock the standalone Web UI.
+    WebToken {
+        /// Rotate the owner web token (logs out active browser sessions).
+        #[arg(long)]
+        rotate: bool,
+    },
     /// stdio MCP shim: this is what Cursor / Claude / Codex / Grok launch.
     Mcp {
         #[arg(long)]
@@ -139,10 +152,26 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
+    /// Benchmark 50-bot VPS density (peak RSS, queue delay, UI RPC latency) + real browser/FFmpeg acceptance flow.
+    Bench {
+        /// Number of configured bots to seed.
+        #[arg(long, default_value_t = 50)]
+        bots: usize,
+        /// Comma-separated heavy-worker concurrency limits to test.
+        #[arg(long, default_value = "1,2,3")]
+        heavy: String,
+        /// Number of concurrent Native Rust API workers.
+        #[arg(long, default_value_t = 10)]
+        api: usize,
+        /// Output raw JSON instead of summary table.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    agentmux_core::config::migrate_legacy_home_if_needed();
     let cli = Cli::parse();
     // The mcp shim speaks JSON-RPC on stdout, so all logging goes to stderr.
     tracing_subscriber::fmt()
@@ -164,7 +193,62 @@ async fn main() -> Result<()> {
         Cmd::Bot { action, args, rotate, adopt } => bot(&action, &args, rotate, adopt).await,
         Cmd::Sync { action, remote, diffs, manual } => sync_cmd(&action, remote.as_deref(), diffs, manual).await,
         Cmd::Uninstall { keep_configs } => uninstall(keep_configs),
-        Cmd::Daemon => agentmux_core::service::run_headless(Core::new()?).await,
+        Cmd::Daemon { web, bind_all } => {
+            if web {
+                // SAFETY: set before spawning daemon runtime threads
+                unsafe { std::env::set_var("MESHBOT_WEB", "1") };
+            }
+            if bind_all {
+                unsafe { std::env::set_var("MESHBOT_BIND_ALL", "1") };
+            }
+            let core = Core::new()?;
+            if web {
+                let gw = Gateway::new(core.clone());
+                if let Ok(tok) = gw.owner_token() {
+                    let tail = if tok.len() >= 6 { &tok[tok.len() - 6..] } else { &tok };
+                    eprintln!("Web UI enabled on http://127.0.0.1:{} (owner token …{tail}; run `agentmux web-token` to view full token)", agentmux_core::gateway::port());
+                }
+            }
+            agentmux_core::service::run_headless(core).await
+        }
+        Cmd::WebToken { rotate } => {
+            let core = Core::new()?;
+            let gw = Gateway::new(core);
+            let tok = if rotate { gw.rotate_owner_token()? } else { gw.owner_token()? };
+            println!("{tok}");
+            Ok(())
+        }
+        Cmd::Bench { bots, heavy, api, json: raw_json } => {
+            let limits: Vec<usize> = heavy
+                .split(',')
+                .filter_map(|s| s.trim().parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .collect();
+            let limits = if limits.is_empty() { vec![1, 2, 3] } else { limits };
+            let density = agentmux_core::bench::run_density_benchmark(bots, &limits, api).await?;
+            let acceptance = agentmux_core::bench::run_acceptance_workflow().await?;
+            let report = serde_json::json!({
+                "density": density,
+                "acceptance": acceptance,
+            });
+            if raw_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("=== MeshBot VPS Density Benchmark ({} Bots, Idle RSS {} MB) ===", report["density"]["configuredBots"], report["density"]["idleDaemonRssMb"]);
+                if let Some(rows) = report["density"]["matrix"].as_array() {
+                    println!("{:<8} {:<12} {:<14} {:<14} {:<14}", "Heavy", "PeakRSS(MB)", "QueueP50(ms)", "QueueP95(ms)", "UI_RPC_P95(ms)");
+                    for r in rows {
+                        println!(
+                            "{:<8} {:<12} {:<14} {:<14} {:<14}",
+                            r["heavyLimit"], r["peakProcessTreeRssMb"], r["queueDelayP50Ms"], r["queueDelayP95Ms"], r["uiRpcLatencyP95Ms"]
+                        );
+                    }
+                }
+                println!("=== Acceptance Workflow ===");
+                println!("{}", serde_json::to_string_pretty(&acceptance)?);
+            }
+            Ok(())
+        }
         Cmd::Mcp { agent } => shim::run(&agent).await,
         Cmd::Connect { agent, no_hook } => {
             each(&agent, connectors::install)?;

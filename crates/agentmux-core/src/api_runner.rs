@@ -137,7 +137,13 @@ fn workspace_tool_defs(allow_edits: bool) -> Vec<Value> {
     tools
 }
 
-async fn exec_workspace_tool(ws: &str, name: &str, args: &Value, allow_edits: bool) -> Result<String> {
+async fn exec_workspace_tool(
+    ws: &str,
+    name: &str,
+    args: &Value,
+    allow_edits: bool,
+    bot: Option<&crate::bots::BotConfig>,
+) -> Result<String> {
     match name {
         "read_file" => {
             let p = args["path"].as_str().unwrap_or("");
@@ -212,6 +218,9 @@ async fn exec_workspace_tool(ws: &str, name: &str, args: &Value, allow_edits: bo
                 bail!("read-only run: write_file is disabled");
             }
             let p = args["path"].as_str().unwrap_or("");
+            if let Some(b) = bot {
+                crate::bots::check_allowed_path(b, ws, p)?;
+            }
             let content = args["content"].as_str().unwrap_or("");
             let target = resolve_ws_path(ws, p, false)?;
             if let Some(parent) = target.parent() {
@@ -225,6 +234,9 @@ async fn exec_workspace_tool(ws: &str, name: &str, args: &Value, allow_edits: bo
                 bail!("read-only run: patch_file is disabled");
             }
             let p = args["path"].as_str().unwrap_or("");
+            if let Some(b) = bot {
+                crate::bots::check_allowed_path(b, ws, p)?;
+            }
             let old = args["old_text"].as_str().unwrap_or("");
             let new = args["new_text"].as_str().unwrap_or("");
             let target = resolve_ws_path(ws, p, true)?;
@@ -244,16 +256,19 @@ async fn exec_workspace_tool(ws: &str, name: &str, args: &Value, allow_edits: bo
             if cmd_str.trim().is_empty() {
                 bail!("command is required");
             }
-            let out = tokio::time::timeout(
-                Duration::from_secs(30),
-                tokio::process::Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(cmd_str)
-                    .current_dir(ws)
-                    .output(),
-            )
-            .await
-            .map_err(|_| anyhow!("command timed out after 30s"))??;
+            if let Some(b) = bot {
+                crate::bots::check_denied_command(b, cmd_str)?;
+            }
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(cmd_str).current_dir(ws);
+            if let Ok(git_env) = crate::checkout::worker_git_env() {
+                for (k, v) in git_env {
+                    cmd.env(k, v);
+                }
+            }
+            let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+                .await
+                .map_err(|_| anyhow!("command timed out after 30s"))??;
             let text = format!(
                 "exit={}\n{}{}",
                 out.status.code().unwrap_or(-1),
@@ -273,6 +288,7 @@ async fn run_one_tool(
     name: &str,
     args: &Value,
     allow_edits: bool,
+    bot: Option<&crate::bots::BotConfig>,
 ) -> String {
     if name.starts_with("mux_") {
         let req = json!({
@@ -295,7 +311,7 @@ async fn run_one_tool(
         }
         }
     } else {
-        match exec_workspace_tool(ws, name, args, allow_edits).await {
+        match exec_workspace_tool(ws, name, args, allow_edits, bot).await {
             Ok(out) => out,
             Err(e) => format!("ERROR: {e}"),
         }
@@ -330,7 +346,21 @@ pub fn run_api_ticket<'a>(
     prompt: &'a str,
     allow_edits: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Value)>> + Send + 'a>> {
-    Box::pin(run_api_ticket_inner(core, spec, ctx, workspace, prompt, allow_edits))
+    Box::pin(run_api_ticket_inner(core, spec, ctx, workspace, prompt, allow_edits, None))
+}
+
+pub fn run_api_ticket_for_bot<'a>(
+    core: &'a Arc<Core>,
+    spec: &'a ApiSpec,
+    ctx: &'a CallerCtx,
+    workspace: &'a str,
+    prompt: &'a str,
+    allow_edits: bool,
+    bot: Option<crate::bots::BotConfig>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Value)>> + Send + 'a>> {
+    Box::pin(async move {
+        run_api_ticket_inner(core, spec, ctx, workspace, prompt, allow_edits, bot.as_ref()).await
+    })
 }
 
 async fn run_api_ticket_inner(
@@ -340,27 +370,34 @@ async fn run_api_ticket_inner(
     workspace: &str,
     prompt: &str,
     allow_edits: bool,
+    bot: Option<&crate::bots::BotConfig>,
 ) -> Result<(String, Value)> {
+    let _api = crate::wakers::acquire_api_permit().await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(crate::config::wake_timeout_secs().max(60)))
         .build()?;
     let schemas = all_tool_schemas(allow_edits);
-    let system_prompt = format!(
+    let bot_persona = bot.map(crate::bots::prompt_section).filter(|s| !s.is_empty());
+    let mut system_prompt = format!(
         "You are @{} running inside AgentMux. Use the provided AgentMux (`mux_*`) and workspace tools when needed, then return a concise final answer.\n{}",
         ctx.agent,
         if allow_edits {
-            "You have worktree edit permissions for this turn."
+            "You have edit permissions for this turn. NEVER run `git commit` or `git push`; leave all edits unstaged for user review in AgentMux Changes."
         } else {
             "This run is read-only: do not modify files."
         }
     );
+    if let Some(p) = bot_persona {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&p);
+    }
 
     match spec.protocol {
         ApiProtocol::OpenAiChat => {
-            run_openai_loop(core, &client, spec, ctx, workspace, &system_prompt, prompt, &schemas, allow_edits).await
+            run_openai_loop(core, &client, spec, ctx, workspace, &system_prompt, prompt, &schemas, allow_edits, bot).await
         }
         ApiProtocol::AnthropicMessages => {
-            run_anthropic_loop(core, &client, spec, ctx, workspace, &system_prompt, prompt, &schemas, allow_edits).await
+            run_anthropic_loop(core, &client, spec, ctx, workspace, &system_prompt, prompt, &schemas, allow_edits, bot).await
         }
     }
 }
@@ -376,6 +413,7 @@ async fn run_openai_loop(
     user_prompt: &str,
     schemas: &[Value],
     allow_edits: bool,
+    bot: Option<&crate::bots::BotConfig>,
 ) -> Result<(String, Value)> {
     let url = format!("{}/chat/completions", spec.base_url.trim_end_matches('/'));
     let oai_tools: Vec<Value> = schemas
@@ -437,7 +475,7 @@ async fn run_openai_loop(
                 .as_str()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_else(|| tc["function"]["arguments"].clone());
-            let out = run_one_tool(core, ctx, ws, fname, &fargs, allow_edits).await;
+            let out = run_one_tool(core, ctx, ws, fname, &fargs, allow_edits, bot).await;
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": id,
@@ -459,6 +497,7 @@ async fn run_anthropic_loop(
     user_prompt: &str,
     schemas: &[Value],
     allow_edits: bool,
+    bot: Option<&crate::bots::BotConfig>,
 ) -> Result<(String, Value)> {
     let base = spec.base_url.trim_end_matches('/');
     let url = if base.ends_with("/v1") {
@@ -528,7 +567,7 @@ async fn run_anthropic_loop(
             let id = tu["id"].as_str().unwrap_or("tool_1");
             let name = tu["name"].as_str().unwrap_or("");
             let input = &tu["input"];
-            let out = run_one_tool(core, ctx, ws, name, input, allow_edits).await;
+            let out = run_one_tool(core, ctx, ws, name, input, allow_edits, bot).await;
             results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": id,

@@ -25,14 +25,22 @@ describe("AgentMux Tauri Desktop E2E", () => {
     expect(ready.hasTauriCore).toBe(true);
   });
 
-  it("renders the desktop shell, Inbox room, and Status Usage & Quotas card", async () => {
+  it("renders the desktop shell, Bots/Bridge rooms, and Status Usage & Quotas card", async () => {
     const usageHeading = await browser.$("//*[contains(text(), 'Usage & Quotas')]");
     await usageHeading.waitForDisplayed({ timeout: 15000 });
     expect(await usageHeading.isDisplayed()).toBe(true);
 
-    const inbox = await browser.$("//*[contains(text(), 'Inbox')]");
-    await inbox.waitForDisplayed({ timeout: 10000 });
-    expect(await inbox.isDisplayed()).toBe(true);
+    const botsToggle = await browser.$("[data-testid='bots-toggle']");
+    await botsToggle.waitForDisplayed({ timeout: 10000 });
+    expect(await botsToggle.isDisplayed()).toBe(true);
+
+    const overview = (await browser.tauri.execute(async ({ core }) => {
+      return await core.invoke("get_overview");
+    })) as { rooms: { title: string }[] };
+    expect(overview.rooms.length).toBeGreaterThan(0);
+    const firstRoom = await browser.$(`//*[contains(text(), '${overview.rooms[0].title}')]`);
+    await firstRoom.waitForDisplayed({ timeout: 10000 });
+    expect(await firstRoom.isDisplayed()).toBe(true);
   });
 
   it("invokes real Rust backend commands (get_overview & get_provider_usage)", async () => {
@@ -109,12 +117,12 @@ describe("AgentMux Tauri Desktop E2E", () => {
     ).toBe(true);
   });
 
-  it("opens Settings modal and navigates Agents & Models", async () => {
+  it("opens Settings modal and navigates Providers & Bots", async () => {
     const settingsBtn = await browser.$("//button[contains(., 'Settings')]");
     await settingsBtn.waitForDisplayed({ timeout: 10000 });
     await settingsBtn.click();
 
-    const agentsTab = await browser.$("//button[contains(., 'Agents & Models')]");
+    const agentsTab = await browser.$("//button[contains(., 'Providers & Bots')]");
     await agentsTab.waitForDisplayed({ timeout: 10000 });
     await agentsTab.click();
 
@@ -130,28 +138,43 @@ describe("AgentMux Tauri Desktop E2E", () => {
     }
   });
 
-  it("keeps Providers collapsed by default, expands on click, and shows live Provider::ping status inside Edit modal", async () => {
-    const claudeBefore = await browser.$("[data-testid='provider-row-claude']");
-    expect(await claudeBefore.isExisting()).toBe(false);
+  it("shows Bots-only sidebar (with quota rings) and opens live Provider::ping status from Status panel", async () => {
+    // Left sidebar must not show the old redundant Providers section
+    const oldProvidersToggle = await browser.$("[data-testid='providers-toggle']");
+    expect(await oldProvidersToggle.isExisting()).toBe(false);
 
-    const toggleBtn = await browser.$("[data-testid='providers-toggle']");
-    await toggleBtn.waitForDisplayed({ timeout: 10000 });
-    await toggleBtn.click();
+    // Bots section shows seeded bots + manage providers shortcut
+    const manageProvs = await browser.$("[data-testid='manage-providers-btn']");
+    expect(await manageProvs.isDisplayed()).toBe(true);
 
-    const claudeRow = await browser.$("[data-testid='provider-row-claude']");
+    // Verify Monitor tab (renamed from Status) + Global Daemon/Public pills above version
+    const monitorTab = await browser.$("[data-testid='right-tab-monitor']");
+    await monitorTab.waitForDisplayed({ timeout: 10000 });
+    expect(await monitorTab.getText()).toBe("Monitor");
+
+    const daemonPill = await browser.$("[data-testid='global-daemon-pill']");
+    await daemonPill.waitForDisplayed({ timeout: 10000 });
+    const tunnelPill = await browser.$("[data-testid='global-tunnel-pill']");
+    expect(await tunnelPill.isDisplayed()).toBe(true);
+
+    // Clicking Public pill jumps directly to Settings -> Public Access
+    await tunnelPill.click();
+    const accessHeading = await browser.$("//*[contains(text(), 'Public Access') or contains(text(), 'Public access')]");
+    await accessHeading.waitForDisplayed({ timeout: 10000 });
+    const closeSettings = await browser.$("//div[contains(@class,'fixed')]//button[.//*[local-name()='svg']]");
+    if (await closeSettings.isExisting()) await closeSettings.click();
+
+    // Clicking a provider inside Monitor -> Health & Handshakes opens ConnectModal with live ping status
+    const claudeRow = await browser.$("[data-testid='status-provider-row-claude']");
     await claudeRow.waitForDisplayed({ timeout: 10000 });
     await claudeRow.click();
 
-    const modalTitle = await browser.$("//h2[contains(., 'Edit Claude Code')]");
+    const modalTitle = await browser.$("//h2[contains(., 'Edit Claude')]");
     await modalTitle.waitForDisplayed({ timeout: 10000 });
 
-    const authErrBadge = await browser.$("//div[contains(@class,'fixed')]//*[contains(translate(text(), 'AUTH ERROR', 'auth error'), 'auth error')]");
-    await authErrBadge.waitForDisplayed({ timeout: 10000 });
-    expect(await authErrBadge.isDisplayed()).toBe(true);
-
-    const reauthBtn = await browser.$("//div[contains(@class,'fixed')]//button[contains(., 'Re-authenticate')]");
-    await reauthBtn.waitForDisplayed({ timeout: 10000 });
-    expect(await reauthBtn.isDisplayed()).toBe(true);
+    const pingBtn = await browser.$("//div[contains(@class,'fixed')]//button[contains(., 'Ping') or contains(., 'Send test ping')]");
+    await pingBtn.waitForDisplayed({ timeout: 10000 });
+    expect(await pingBtn.isDisplayed()).toBe(true);
 
     const closeBtn = await browser.$("//div[contains(@class,'fixed')]//button[.//*[local-name()='svg']]");
     if (await closeBtn.isExisting()) {

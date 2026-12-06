@@ -101,7 +101,13 @@ impl Provider for ClaudeCode {
         let s = |x: &str| x.to_string();
         let mut args = vec![s("-p"), s(r.prompt), s("--permission-mode"), s(if r.allow_edits { "acceptEdits" } else { "plan" })];
         if let Some(m) = r.model.map(str::trim).filter(|m| !m.is_empty()) {
-            args.extend([s("--model"), s(m)]);
+            let (base_m, eff) = crate::providers::gemini::split_model_thinking(m);
+            if !base_m.is_empty() {
+                args.extend([s("--model"), s(base_m)]);
+            }
+            if let Some(e) = eff {
+                args.extend([s("--effort"), s(e)]);
+            }
         }
         Some(WakeSpec {
             bin: binary()?,

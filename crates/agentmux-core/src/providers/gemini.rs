@@ -23,6 +23,97 @@ pub fn settings_path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".gemini/settings.json")
 }
 
+pub fn split_model_thinking(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('@') {
+        Some((m, e)) if !e.trim().is_empty() => (m.trim(), Some(e.trim())),
+        _ => (raw.trim(), None),
+    }
+}
+
+/// Write an isolated Gemini CLI system-settings override JSON file inside `~/.agentmux/run/`
+/// (0700 dir so Gemini CLI's security check accepts it without warning) configuring
+/// `modelConfigs.customOverrides` with `thinkingLevel` (Gemini 3+/4) or `thinkingBudget` (2.5).
+pub fn write_thinking_system_settings(base_model: Option<&str>, effort: &str, tag: &str) -> Result<PathBuf> {
+    let eff = effort.trim().to_lowercase();
+    let bm = base_model.map(str::trim).filter(|s| !s.is_empty());
+    let is_25 = bm.is_some_and(|m| m.to_lowercase().starts_with("gemini-2.5"));
+    let is_25_pro = bm.is_some_and(|m| m.to_lowercase().starts_with("gemini-2.5-pro"));
+
+    let thinking_cfg = if is_25 {
+        let budget: i64 = match eff.as_str() {
+            "off" | "0" => if is_25_pro { 128 } else { 0 },
+            "low" => 2048,
+            "medium" => 8192,
+            "high" | "xhigh" | "max" => 24576,
+            _ => -1, // dynamic
+        };
+        json!({
+            "includeThoughts": budget != 0,
+            "thinkingBudget": budget,
+        })
+    } else {
+        let level = match eff.as_str() {
+            "low" | "off" | "minimal" => "LOW",
+            "medium" => "MEDIUM",
+            _ => "HIGH",
+        };
+        json!({
+            "includeThoughts": true,
+            "thinkingLevel": level,
+        })
+    };
+
+    let mut overrides = vec![
+        json!({
+            "match": { "model": "chat-base" },
+            "modelConfig": { "generateContentConfig": { "thinkingConfig": thinking_cfg } }
+        }),
+        json!({
+            "match": { "model": "chat-base-3" },
+            "modelConfig": { "generateContentConfig": { "thinkingConfig": thinking_cfg } }
+        }),
+        json!({
+            "match": { "model": "chat-base-2.5" },
+            "modelConfig": { "generateContentConfig": { "thinkingConfig": thinking_cfg } }
+        }),
+    ];
+    if let Some(m) = bm {
+        overrides.push(json!({
+            "match": { "model": m },
+            "modelConfig": { "generateContentConfig": { "thinkingConfig": thinking_cfg } }
+        }));
+    }
+
+    let dir = crate::config::run_dir();
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let safe_tag: String = tag.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = dir.join(format!("gemini-thinking-{safe_tag}.json"));
+
+    let mut doc = if Path::new("/Library/Application Support/GeminiCli/settings.json").is_file() {
+        std::fs::read_to_string("/Library/Application Support/GeminiCli/settings.json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}))
+    } else {
+        json!({})
+    };
+    let mut existing_custom = doc["modelConfigs"]["customOverrides"].as_array().cloned().unwrap_or_default();
+    existing_custom.extend(overrides);
+    if !doc["modelConfigs"].is_object() {
+        doc["modelConfigs"] = json!({});
+    }
+    doc["modelConfigs"]["customOverrides"] = Value::Array(existing_custom);
+
+    crate::vault::atomic_write(&path, &serde_json::to_string_pretty(&doc)?)?;
+    Ok(path)
+}
+
 /// Policy TOML passed via `--policy` so headless Gemini CLI keeps AgentMux MCP tools
 /// enabled even during read-only runs (Gemini's built-in `plan` mode strips MCP tools from the
 /// active toolset, whereas `--approval-mode default` + this policy blocks `write_file`, `replace`,
@@ -118,7 +209,10 @@ impl Provider for Gemini {
             if r.session.is_empty() { chat_hook::wake_session_id() } else { s(r.session) },
         ]);
         if let Some(m) = r.model.map(str::trim).filter(|m| !m.is_empty()) {
-            args.extend([s("-m"), s(m)]);
+            let (base_m, _) = split_model_thinking(m);
+            if !base_m.is_empty() {
+                args.extend([s("-m"), s(base_m)]);
+            }
         }
         Some(WakeSpec {
             bin: find_bin("gemini")?,

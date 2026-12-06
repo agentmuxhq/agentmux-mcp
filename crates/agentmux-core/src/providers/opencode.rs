@@ -81,7 +81,10 @@ impl Provider for OpenCode {
         let agent = if r.allow_edits { "build" } else { "plan" };
         let mut args = vec![s("run"), s("--agent"), s(agent), s("--auto"), s("--archived"), s("--title"), format!("AgentMux {}", r.ticket)];
         if let Some(m) = r.model.map(str::trim).filter(|m| !m.is_empty()) {
-            args.extend([s("--model"), s(m)]);
+            let (base_m, _) = crate::providers::gemini::split_model_thinking(m);
+            if !base_m.is_empty() {
+                args.extend([s("--model"), s(base_m)]);
+            }
         }
         args.push(s(r.prompt));
         Some(WakeSpec { bin: binary()?, args })

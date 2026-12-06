@@ -54,21 +54,26 @@ pub async fn serve_with(core: Arc<Core>, gateway: Option<Arc<Gateway>>, mut shut
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     }
+    let pid_file = dir.join("daemon.pid");
+    let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+    let (local_stop_tx, mut local_stop_rx) = watch::channel(false);
     tracing::info!("agentmux daemon listening on {}", sock.display());
     loop {
         let (stream, _) = tokio::select! {
             r = listener.accept() => r?,
             _ = shutdown.changed() => break,
+            _ = local_stop_rx.changed() => break,
         };
-        let (core, rx, gw) = (core.clone(), shutdown.clone(), gateway.clone());
+        let (core, rx, gw, stop_tx) = (core.clone(), shutdown.clone(), gateway.clone(), local_stop_tx.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(core, gw, stream, rx).await {
+            if let Err(e) = handle_conn(core, gw, stream, rx, Some(stop_tx)).await {
                 tracing::debug!("connection ended: {e}");
             }
         });
     }
     drop(listener);
     let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&pid_file);
     Ok(())
 }
 
@@ -133,7 +138,13 @@ impl Switch {
     }
 }
 
-async fn handle_conn(core: Arc<Core>, gateway: Option<Arc<Gateway>>, stream: UnixStream, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+async fn handle_conn(
+    core: Arc<Core>,
+    gateway: Option<Arc<Gateway>>,
+    stream: UnixStream,
+    mut shutdown: watch::Receiver<bool>,
+    stop_tx: Option<watch::Sender<bool>>,
+) -> Result<()> {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
 
@@ -141,7 +152,7 @@ async fn handle_conn(core: Arc<Core>, gateway: Option<Arc<Gateway>>, stream: Uni
     let Some(first) = (tokio::select! { l = lines.next_line() => l?, _ = shutdown.changed() => return Ok(()) }) else { return Ok(()) };
     let hello: Value = serde_json::from_str(&first)?;
     if hello.get("agentmux_control").is_some() {
-        return control(gateway, lines, w).await;
+        return control(gateway, lines, w, stop_tx).await;
     }
     let h = &hello["agentmux_hello"];
     let agent = h["agent"].as_str().unwrap_or("").to_string();
@@ -211,18 +222,33 @@ pub async fn control_request_with(cmd: &str, args: Value) -> Result<Value> {
     }
 }
 
-/// One request per connection: `{"cmd": "tunnel.status" | "tunnel.start" | "tunnel.stop" | "tunnel.verify" | "tunnel.restore" | "tunnel.dismiss_lost" | "tunnel.reauth" (+ `authtoken` for ngrok) | "tokens.reload" | "ping"}`.
+/// One request per connection: `{"cmd": "tunnel.status" | ... | "ping" | "daemon.shutdown"}`.
 /// Only reachable through the 0600 socket, i.e. by this macOS user.
 async fn control(
     gateway: Option<Arc<Gateway>>,
     mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     mut w: tokio::net::unix::OwnedWriteHalf,
+    stop_tx: Option<watch::Sender<bool>>,
 ) -> Result<()> {
     let Some(line) = lines.next_line().await? else { return Ok(()) };
     let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
     let cmd = req["cmd"].as_str().unwrap_or("");
     let out = match (cmd, &gateway) {
-        ("ping", g) => json!({"ok": true, "result": {"gateway": g.is_some()}}),
+        ("ping", g) => json!({
+            "ok": true,
+            "result": {
+                "gateway": g.is_some(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "toolCount": mcp::tools().len(),
+                "pid": std::process::id(),
+            }
+        }),
+        ("daemon.shutdown", _) => {
+            if let Some(tx) = stop_tx {
+                let _ = tx.send(true);
+            }
+            json!({"ok": true, "result": true})
+        }
         (_, None) => json!({"ok": false, "error": "this AgentMux process doesn't run the tunnel"}),
         ("tunnel.status", Some(g)) => json!({"ok": true, "result": g.status()}),
         ("tunnel.start", Some(g)) => match g.start().await {
@@ -265,4 +291,80 @@ async fn control(
     w.write_all(format!("{out}\n").as_bytes()).await?;
     let _ = w.shutdown().await;
     Ok(())
+}
+
+/// If another daemon owns the socket and has fewer MCP tools than this build (for example an
+/// older pre-Plan-Mode `/Applications/AgentMux.app` daemon), shut it down so this process can take
+/// over the socket and expose current tools (`mux_update_plan`, `mux_create_plan`, …) seamlessly.
+pub async fn take_over_if_stale() -> bool {
+    let Ok(info) = control_request("ping").await else {
+        return false;
+    };
+    let expected = mcp::tools().len() as u64;
+    let remote_tools = info["toolCount"].as_u64();
+    let is_stale = remote_tools.is_none_or(|n| n < expected);
+    if !is_stale {
+        return false;
+    }
+
+    tracing::info!(
+        "Replacing stale AgentMux daemon (toolCount={remote_tools:?}, expected={expected})"
+    );
+    let _ = control_request("daemon.shutdown").await;
+    let sock = config::socket_path();
+    for _ in 0..15 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !sock.exists() || UnixStream::connect(&sock).await.is_err() {
+            let _ = std::fs::remove_file(&sock);
+            return true;
+        }
+    }
+
+    // Legacy daemon without `daemon.shutdown`: locate PID via daemon.pid or socket owner and SIGTERM
+    #[cfg(unix)]
+    {
+        let mut pid: Option<String> = std::fs::read_to_string(config::run_dir().join("daemon.pid"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if pid.is_none() {
+            if let Ok(out) = std::process::Command::new("lsof")
+                .args(["-t", &sock.to_string_lossy()])
+                .output()
+            {
+                if out.status.success() {
+                    let first = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !first.is_empty() {
+                        pid = Some(first);
+                    }
+                }
+            }
+        }
+        if let Some(p) = pid {
+            if let Ok(ps) = std::process::Command::new("ps")
+                .args(["-p", &p, "-o", "command="])
+                .output()
+            {
+                let cmdline = String::from_utf8_lossy(&ps.stdout);
+                if cmdline.contains("agentmux") {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &p])
+                        .status();
+                    for _ in 0..20 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        if UnixStream::connect(&sock).await.is_err() {
+                            let _ = std::fs::remove_file(&sock);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }

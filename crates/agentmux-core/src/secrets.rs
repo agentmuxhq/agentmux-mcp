@@ -10,7 +10,16 @@ use std::sync::Mutex;
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 fn file_store() -> Option<std::path::PathBuf> {
-    std::env::var_os("AGENTMUX_SECRETS_FILE").map(std::path::PathBuf::from)
+    if let Some(p) = std::env::var_os("MESHBOT_SECRETS_FILE").or_else(|| std::env::var_os("AGENTMUX_SECRETS_FILE")) {
+        return Some(std::path::PathBuf::from(p));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return Some(crate::config::home().join("secrets.json"));
+        }
+    }
+    None
 }
 
 fn file_read(path: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>> {
@@ -68,16 +77,23 @@ pub fn externally_managed(name: &str) -> bool {
     env_managed(name)
 }
 
-const SERVICE: &str = "dev.agentmux";
+const SERVICE: &str = "dev.meshbot";
+const LEGACY_SERVICE: &str = "dev.agentmux";
 
 fn env_name(name: &str) -> String {
     format!("AGENTMUX_SECRET_{}", name.to_uppercase().replace(['-', '.', ':'], "_"))
 }
 
+fn mesh_env_name(name: &str) -> String {
+    format!("MESHBOT_SECRET_{}", name.to_uppercase().replace(['-', '.', ':'], "_"))
+}
+
 pub fn get(name: &str) -> Result<Option<String>> {
-    if let Ok(v) = std::env::var(env_name(name)) {
-        if !v.is_empty() {
-            return Ok(Some(v));
+    for k in [mesh_env_name(name), env_name(name)] {
+        if let Ok(v) = std::env::var(&k) {
+            if !v.is_empty() {
+                return Ok(Some(v));
+            }
         }
     }
     if let Some(path) = file_store() {
@@ -88,14 +104,21 @@ pub fn get(name: &str) -> Result<Option<String>> {
     let entry = keyring::Entry::new(SERVICE, name).map_err(|e| anyhow!("keychain unavailable: {e}"))?;
     match entry.get_password() {
         Ok(p) => Ok(Some(p)),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring::Error::NoEntry) => {
+            if let Ok(legacy) = keyring::Entry::new(LEGACY_SERVICE, name) {
+                if let Ok(p) = legacy.get_password() {
+                    return Ok(Some(p));
+                }
+            }
+            Ok(None)
+        }
         Err(e) => Err(anyhow!("keychain read failed: {e}")),
     }
 }
 
 /// When a secret comes from the environment (CI, tests), the keychain is left alone entirely.
 fn env_managed(name: &str) -> bool {
-    std::env::var_os(env_name(name)).is_some()
+    std::env::var_os(mesh_env_name(name)).is_some() || std::env::var_os(env_name(name)).is_some()
 }
 
 pub fn set(name: &str, value: &str) -> Result<()> {

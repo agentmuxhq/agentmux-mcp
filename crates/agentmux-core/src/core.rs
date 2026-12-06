@@ -352,6 +352,15 @@ impl Core {
     /// guessing or failing.
     pub fn resolve_agent_in(&self, raw: &str, session_hint: Option<&str>) -> Result<String> {
         let want = raw.trim().trim_start_matches('@');
+        // Exact Bot id or Bot name resolves directly (e.g. `bot:cursor-reviewer` or `Cursor Reviewer`)
+        if let Some(bot) = self.vault.resolve_bot(want)? {
+            // Only keep family-level multi-profile disambiguation when user typed a bare family name
+            // (e.g. `grok`, `claude`) that has multiple provider profiles and isn't a custom `bot:*`.
+            let is_bare_family = !want.contains(':') && bot.id.eq_ignore_ascii_case(crate::providers::family_of(&bot.id));
+            if !is_bare_family {
+                return Ok(bot.id);
+            }
+        }
         let providers = self.vault.providers()?;
         let list = |ps: &[&Value]| ps.iter().map(|p| format!("{} ({})", p["id"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ");
         let fam_profiles: Vec<&Value> = providers
@@ -403,7 +412,12 @@ impl Core {
             .collect();
         match hits.len() {
             1 => Ok(hits[0]["id"].as_str().unwrap_or("").to_string()),
-            0 => bail!("unknown agent '{want}'. Reachable: {}", list(&providers.iter().collect::<Vec<_>>())),
+            0 => {
+                if let Some(bot) = self.vault.resolve_bot(want)? {
+                    return Ok(bot.id);
+                }
+                bail!("unknown agent '{want}'. Reachable: {}", list(&providers.iter().collect::<Vec<_>>()))
+            }
             _ => bail!("'{want}' matches several agents: {} — use the exact id", list(&hits)),
         }
     }
@@ -644,14 +658,23 @@ impl Core {
             }
             _ => None,
         };
-        let hop = ctx.hop + 1;
+        let hop = if ctx.agent.starts_with("routine:") {
+            ctx.hop
+        } else {
+            ctx.hop + 1
+        };
         if hop > config::MAX_HOPS {
             bail!("hop limit ({}) reached: this question was itself triggered by a chain of asks", config::MAX_HOPS);
         }
         // One open question at a time to an agent that gets woken (each one costs a run). An
         // inbox-only agent (Claude Desktop, a bot without a webhook) just reads its questions next
         // time it's used, so they queue up there instead of blocking follow-ups.
-        let inbox_only = self.vault.providers()?.into_iter().find(|p| p["id"] == to).is_some_and(|p| p["wakeKind"] == "inbox");
+        let target_prov = self
+            .vault
+            .resolve_bot(to)?
+            .map(|b| b.primary_provider)
+            .unwrap_or_else(|| to.to_string());
+        let inbox_only = self.vault.providers()?.into_iter().find(|p| p["id"] == target_prov).is_some_and(|p| p["wakeKind"] == "inbox");
         if opts.note {
             // Notes: one open note per target thread (its agent works through one at a time).
             if let Some(Pick::Continue { session, .. }) = &preset {
@@ -874,7 +897,15 @@ impl Core {
 
     fn ticket_permissions(&self, t: &Value, r: &Value) -> (bool, bool) {
         let from = t["from"].as_str().unwrap_or("");
+        let to = t["to"].as_str().unwrap_or("");
         let sess = t["sessionId"].as_str().unwrap_or("");
+        // Mechanical Bot role/guardrail lock: if the Bot is read-only (e.g. Reviewer / Researcher),
+        // it NEVER gets write permissions even in editable rooms or approved tickets.
+        if let Ok(Some(bot)) = self.vault.resolve_bot(to) {
+            if !bot.can_edit {
+                return (false, true);
+            }
+        }
         if t["approved"] == true {
             let state = self.vault.approval(sess).ok().flatten().and_then(|a| a["state"].as_str().map(String::from));
             return match state.as_deref() {
@@ -887,24 +918,134 @@ impl Core {
         let allow = r["allowEdits"].as_bool().unwrap_or(false) && !restricted;
         (allow, restricted)
     }
+}
+
+#[derive(Clone, Debug)]
+struct ExecCandidate {
+    provider_id: String,
+    model: Option<String>,
+    is_fallback: bool,
+}
+
+fn format_model_effort(model: Option<&str>, effort: Option<&str>) -> Option<String> {
+    let m = model.map(str::trim).filter(|s| !s.is_empty())?;
+    let e = effort.map(str::trim).filter(|s| !s.is_empty());
+    match e {
+        Some(ef) if !m.contains('@') => Some(format!("{m}@{ef}")),
+        _ => Some(m.to_string()),
+    }
+}
+
+fn is_failover_error(msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    [
+        "rate limit",
+        "429",
+        "quota",
+        "insufficient",
+        "credits",
+        "overloaded",
+        "502",
+        "503",
+        "504",
+        "529",
+        "auth",
+        "unauthorized",
+        "401",
+        "expired",
+        "not logged in",
+        "no cli found",
+        "timed out",
+        "unreachable",
+        "failed to start",
+        "connection",
+        "unavailable",
+        "offline",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+}
+
+impl Core {
+    fn build_candidates(&self, bot: Option<&crate::bots::BotConfig>, to: &str, ticket_model: Option<&str>, allow: bool) -> Vec<ExecCandidate> {
+        let mut out = Vec::new();
+        let primary_prov = bot
+            .map(|b| b.primary_provider.clone())
+            .unwrap_or_else(|| to.to_string());
+        let role_key = if allow { "execute" } else { "plan" };
+        let primary_model = ticket_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                bot.and_then(|b| format_model_effort(b.primary_model.as_deref(), b.primary_effort.as_deref()))
+            })
+            .or_else(|| {
+                self.vault
+                    .setting(&format!("model.{primary_prov}.{role_key}"))
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        out.push(ExecCandidate {
+            provider_id: primary_prov,
+            model: primary_model,
+            is_fallback: false,
+        });
+        if let Some(b) = bot {
+            for fb in &b.fallbacks {
+                let pid = fb.provider_id.trim();
+                if pid.is_empty() {
+                    continue;
+                }
+                let fb_model = format_model_effort(fb.model.as_deref(), fb.reasoning_effort.as_deref())
+                    .or_else(|| {
+                        self.vault
+                            .setting(&format!("model.{pid}.{role_key}"))
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                out.push(ExecCandidate {
+                    provider_id: pid.to_string(),
+                    model: fb_model,
+                    is_fallback: true,
+                });
+            }
+        }
+        out
+    }
 
     async fn run_ticket(self: Arc<Self>, ticket_id: String) {
         let Ok(Some(t)) = self.vault.ticket(&ticket_id) else { return };
         let to = t["to"].as_str().unwrap_or("").to_string();
-        let from = t["from"].as_str().unwrap_or("").to_string();
+        let bot = self.vault.resolve_bot(&to).ok().flatten();
+        let primary_prov = bot
+            .as_ref()
+            .map(|b| b.primary_provider.clone())
+            .unwrap_or_else(|| to.clone());
         let kind = self
             .vault
             .providers()
             .ok()
-            .and_then(|ps| ps.into_iter().find(|p| p["id"] == to.as_str()))
+            .and_then(|ps| ps.into_iter().find(|p| p["id"] == primary_prov.as_str()))
             .and_then(|p| p["wakeKind"].as_str().map(String::from))
             .unwrap_or_else(|| "inbox".into());
-        // Milestone 4: the agent's own conversation on this thread, resumed, comes first.
-        if crate::resume::supports(&to) {
+
+        if kind == "webhook" {
+            self.wake_webhook(&ticket_id, &t).await;
+            return;
+        }
+
+        // Milestone 4: the bot's own conversation on this thread, resumed, comes first
+        // (even when wake_kind is "inbox", e.g. Codex desktop app conversations).
+        if bot.as_ref().is_none_or(|b| b.harness != "hermes") && crate::resume::supports(&primary_prov) {
             if let Ok(Some(link)) = self.vault.native_for(&to, t["sessionId"].as_str().unwrap_or("")) {
-                match crate::resume::check(&self.vault, &link) {
+                let mut check_link = link.clone();
+                check_link.agent = primary_prov.clone();
+                match crate::resume::check(&self.vault, &check_link) {
                     Ok(()) => {
-                        if self.run_resumed(&ticket_id, &t, &link).await {
+                        if self.run_resumed_with(&ticket_id, &t, &link, &primary_prov, bot.as_ref()).await {
                             return;
                         }
                     }
@@ -914,189 +1055,44 @@ impl Core {
                 }
             }
         }
-        if kind == "webhook" {
-            self.wake_webhook(&ticket_id, &t).await;
-            return;
-        }
-        if kind == "api" {
-            self.wake_api(&ticket_id, &t).await;
-            return;
-        }
-        if kind != "cli" {
+
+        if kind == "inbox" && bot.as_ref().is_none_or(|b| b.fallbacks.is_empty()) {
             // Inbox-only: the recipient picks this up via mux_inbox on its next turn.
             return;
         }
+        self.run_with_failover(&ticket_id, &t, bot.as_ref()).await;
+    }
+
+    async fn run_with_failover(self: Arc<Self>, ticket_id: &str, t: &Value, bot: Option<&crate::bots::BotConfig>) {
+        let to = t["to"].as_str().unwrap_or("").to_string();
+        let from = t["from"].as_str().unwrap_or("").to_string();
         let room = t["roomId"].as_str().unwrap_or("").to_string();
         let r = self.vault.room(&room).ok().flatten().unwrap_or(json!({}));
         let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
-        // A question that descends from a cloud bot (directly, through a `then` handoff, or asked by an
-        // agent woken for such a ticket) never wakes an agent with edit rights unless explicitly
-        // approved via mux_approve (Phase 2).
-        let (allow, restricted) = self.ticket_permissions(&t, &r);
-        // A restricted ticket only wakes an agent whose CLI really runs read-only (a custom adapter
-        // needs `read_only_args`); a prompt asking it not to edit isn't enough.
-        if restricted && !crate::providers::get(&to).is_some_and(|p| p.enforces_read_only()) {
-            let _ = self.finish(&ticket_id, "failed", &format!("@{to} can't be woken for this question: it came from a cloud bot, so the agent must run read-only, and @{to}'s adapter has no read_only_args to enforce that. Add read_only_args to its manifest (or answer from its inbox)."), None);
-            return;
-        }
-        // A fresh agent gets the brief (milestone 4): bounded, cache-friendly, hard rules whole.
-        let mut prompt = match crate::brief::build(&self.vault, &t, &r, allow) {
+        let (allow, restricted) = self.ticket_permissions(t, &r);
+        let candidates = self.build_candidates(bot, &to, t["model"].as_str(), allow);
+        let primary_prov = candidates
+            .first()
+            .map(|c| c.provider_id.clone())
+            .unwrap_or_else(|| to.clone());
+
+        let mut prompt = match crate::brief::build(&self.vault, t, &r, allow) {
             Ok(b) => b.text(),
             Err(e) => {
-                let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
+                let _ = self.finish(ticket_id, "failed", &e.to_string(), None);
                 return;
             }
         };
-        let _ = self.vault.set_ticket_status(&ticket_id, "running");
-        self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room}));
-        let mut env = vec![
-            ("AGENTMUX_TICKET".to_string(), ticket_id.clone()),
-            ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
-            ("AGENTMUX_AGENT".to_string(), to.clone()),
-        ];
-        env.extend(crate::auth::profile_env(&self.vault, &to));
-        // A run that may edit works in the thread's own git worktree, never your checkout, and its
-        // git refuses commit and push (milestone 4, `checkout.rs`).
-        let (mut cwd, mut checkout) = (ws.clone(), None);
-        if allow && self.wants_worktree(&t) {
-            let lease = config::wake_timeout_secs() as i64 + 120;
-            match crate::checkout::prepare(&self.vault, t["sessionId"].as_str().unwrap_or(""), &ws, &ticket_id, lease) {
-                Ok(Some(co)) => {
-                    cwd = co.path.to_string_lossy().to_string();
-                    env.extend(co.env.clone());
-                    prompt.push_str(&format!(
-                        "\n(You are working in this thread's own git worktree, {} on branch {}. Your changes stay there for the developer to review and commit: don't commit or push.)\n",
-                        co.path.display(),
-                        co.branch
-                    ));
-                    checkout = Some(co);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = self.finish(&ticket_id, "failed", &format!("couldn't prepare a worktree for this run: {e}"), None);
-                    return;
-                }
-            }
-        }
-        if let Err(e) = wakers::preflight_auth_with_env(&to, &env).await {
-            let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
-            return;
-        }
-        // Agents whose fresh runs get an AgentMux session id: remembered for the thread, so its next
-        // question resumes this session instead of starting over.
-        let wake_session = if crate::providers::family_of(&to) == "cursor" {
-            if crate::providers::cursor::binary().is_some() {
-                match crate::providers::cursor::Cursor::create_chat_with_env(&cwd, &env).await {
-                    Ok(id) => Some(id),
-                    Err(e) if wakers::is_signed_out(&e.to_string()) => {
-                        let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
-                        return;
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            crate::resume::owns_fresh_sessions(&to).then(crate::providers::chat_hook::wake_session_id)
-        };
-        if let Some(id) = &wake_session {
-            env.push(("AGENTMUX_WAKE_SESSION".to_string(), id.clone()));
-        }
-        let model = t["model"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from)
-            .or_else(|| {
-                let role = if allow { "execute" } else { "plan" };
-                self.vault.setting(&format!("model.{to}.{role}")).ok().flatten().filter(|s| !s.trim().is_empty())
-            });
-        let run = self.vault.record_run(&ticket_id, &to, "fresh", wake_session.as_deref(), "no resumable conversation linked to this thread").ok();
-        let outcome = wakers::run_wake_with_model(&to, &prompt, &cwd, allow, restricted, model.as_deref(), &env, Some((&self.vault, "worker_start"))).await;
-        let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, &ticket_id));
-        // The project's own rules check (`.agentmux/check`), on what the run changed.
-        let run_check = self.vault.setting("worktree.run_project_check").ok().flatten().as_deref() != Some("off");
-        let check = match (&checkout, &files) {
-            (Some(co), Some(f)) if run_check && !f.is_empty() => {
-                let (co, f) = (co.path.clone(), f.clone());
-                let c = crate::checkout::Checkout { path: co, branch: checkout.as_ref().unwrap().branch.clone(), env: vec![] };
-                tokio::task::spawn_blocking(move || crate::checkout::project_check(&c, &f)).await.ok().flatten()
-            }
-            _ => None,
-        };
-        let mut worktree = checkout.as_ref().map(|co| json!({"worktree": co.path, "branch": co.branch, "filesChanged": files,
-            "projectCheck": check.as_ref().map(|(ok, out)| json!({"passed": ok, "output": out}))}));
-        match outcome {
-            Ok(raw_text) => {
-                let fam = crate::providers::family_of(&to);
-                let (text, json_sid, usage) = if fam == "cursor" {
-                    let ((t, u), sid) = crate::resume::parse_cursor_json(&raw_text);
-                    (if t.is_empty() { raw_text } else { t }, sid, u)
-                } else if fam == "hermes" {
-                    let ((t, u), sid) = crate::resume::parse_hermes_json(&raw_text);
-                    (if t.is_empty() { raw_text } else { t }, sid, u)
-                } else {
-                    (raw_text, None, Value::Null)
-                };
-                if let Some(run) = run {
-                    let mut meta = worktree.take().unwrap_or(Value::Null);
-                    if !usage.is_null() {
-                        if let Some(obj) = meta.as_object_mut() {
-                            obj.insert("usage".into(), usage);
-                        } else {
-                            meta = usage;
-                        }
-                    }
-                    let _ = self.vault.end_run(run, true, &meta);
-                }
-                if let Some(id) = json_sid.as_deref().or(wake_session.as_deref()) {
-                    let _ = self.vault.link_native(&to, id, &ws, t["sessionId"].as_str().unwrap_or(""));
-                }
-                let (mut text, mut result) = crate::brief::parse_result(&text);
-                if let Some((false, out)) = &check {
-                    text.push_str(&format!("\n\n⚠ The project's check (.agentmux/check) failed on these changes:\n{out}"));
-                    if let Some(r) = result.as_mut() {
-                        r["outcome"] = json!("partial");
-                        r["summary"] = json!(format!("{} (project check failed)", r["summary"].as_str().unwrap_or("")));
-                    }
-                }
-                let _ = self.finish_with_result(&ticket_id, "answered", &text, None, &[], result);
-            }
-            Err(e) => {
-                if let Some(run) = run {
-                    let _ = self.vault.end_run(run, false, &json!({"error": crate::memory::clip(&e.to_string(), 300)}));
-                }
-                let _ = self.finish(&ticket_id, "failed", &e.to_string(), None);
-            }
-        }
-    }
 
-    /// Deliver a ticket into the recipient's linked conversation by resuming it. True when the
-    /// ticket was answered this way; false (with the reason on the run) to fall back to the normal path.
-    async fn run_resumed(self: &Arc<Self>, ticket_id: &str, t: &Value, link: &crate::resume::Link) -> bool {
-        let to = link.agent.as_str();
-        let from = t["from"].as_str().unwrap_or("");
-        let room = t["roomId"].as_str().unwrap_or("");
-        let r = self.vault.room(room).ok().flatten().unwrap_or(json!({}));
-        let (allow, _restricted) = self.ticket_permissions(t, &r);
-        let thread = self.vault.session_title(t["sessionId"].as_str().unwrap_or("")).ok().flatten().unwrap_or_default();
-        let delta = crate::brief::build_delta(&self.vault, t, &r).ok().flatten();
-        let mut prompt = crate::resume::prompt_with_delta(t, &thread, !allow, delta.as_deref());
-        let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
-        let base_cwd = if Path::new(&link.cwd).is_dir() { link.cwd.clone() } else { ws.clone() };
-        let mut env = vec![
-            ("AGENTMUX_TICKET".to_string(), ticket_id.to_string()),
-            ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
-            ("AGENTMUX_AGENT".to_string(), to.to_string()),
-        ];
-        env.extend(crate::auth::profile_env(&self.vault, to));
-        let (mut cwd, mut checkout) = (base_cwd.clone(), None);
+        let _ = self.vault.set_ticket_status(ticket_id, "running");
+        self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room}));
+
+        let (mut cwd, mut checkout) = (ws.clone(), None);
         if allow && self.wants_worktree(t) {
             let lease = config::wake_timeout_secs() as i64 + 120;
             match crate::checkout::prepare(&self.vault, t["sessionId"].as_str().unwrap_or(""), &ws, ticket_id, lease) {
                 Ok(Some(co)) => {
                     cwd = co.path.to_string_lossy().to_string();
-                    env.extend(co.env.clone());
                     prompt.push_str(&format!(
                         "\n(You are working in this thread's own git worktree, {} on branch {}. Your changes stay there for the developer to review and commit: don't commit or push.)\n",
                         co.path.display(),
@@ -1107,20 +1103,415 @@ impl Core {
                 Ok(None) => {}
                 Err(e) => {
                     let _ = self.finish(ticket_id, "failed", &format!("couldn't prepare a worktree for this run: {e}"), None);
-                    return true;
+                    return;
                 }
+            }
+        } else if allow {
+            prompt.push_str("\n(You are editing in-place in the room workspace. AgentMux snapshots your changes for review in Changes: NEVER run git commit or git push — leave all edits unstaged.)\n");
+        }
+
+        let snap_mode = if checkout.is_some() { "worktree" } else { "inplace" };
+        let snap_id = if allow {
+            let (v2, sess2, tid2, to2, mode2, ws2, wt2) = (
+                self.vault.clone(),
+                t["sessionId"].as_str().unwrap_or("").to_string(),
+                ticket_id.to_string(),
+                to.clone(),
+                snap_mode.to_string(),
+                ws.clone(),
+                checkout.as_ref().map(|c| c.path.clone()),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::snapshot::capture_pre(&v2, &sess2, &tid2, &to2, &mode2, &ws2, wt2.as_deref()).ok().flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
+        let mut first_failure: Option<String> = None;
+        let mut last_err = String::new();
+        let skip_ping = std::env::var("AGENTMUX_SKIP_PREFLIGHT_PING").ok().as_deref() == Some("1");
+        let providers_list = self.vault.providers().unwrap_or_default();
+
+        for (idx, cand) in candidates.iter().enumerate() {
+            let has_more = idx + 1 < candidates.len();
+            if restricted && !crate::providers::get(&cand.provider_id).is_some_and(|p| p.enforces_read_only()) {
+                let err_msg = format!(
+                    "@{} can't be woken for this question: it must run read-only, and @{}'s adapter has no read_only_args to enforce that. Add read_only_args to its manifest (or answer from its inbox).",
+                    cand.provider_id, cand.provider_id
+                );
+                if first_failure.is_none() {
+                    first_failure = Some(err_msg.clone());
+                }
+                last_err = err_msg;
+                if has_more {
+                    continue;
+                }
+                break;
+            }
+
+            // Skip unhealthy primary if a fallback exists
+            if !skip_ping && has_more {
+                if let Ok(h) = crate::providers::ping_health(&self.vault, &cand.provider_id, false).await {
+                    if !h.reachable {
+                        let reason = format!("{} ({})", h.status.replace('_', " "), h.detail);
+                        if first_failure.is_none() {
+                            first_failure = Some(reason.clone());
+                        }
+                        last_err = reason;
+                        continue;
+                    }
+                }
+            }
+
+            let use_hermes = bot.is_some_and(|b| b.harness == "hermes") && !cand.is_fallback;
+            let cand_wake = if use_hermes {
+                "cli".to_string()
+            } else {
+                providers_list
+                    .iter()
+                    .find(|p| p["id"] == cand.provider_id.as_str())
+                    .and_then(|p| p["wakeKind"].as_str().map(String::from))
+                    .unwrap_or_else(|| "cli".into())
+            };
+
+            let mut env = vec![
+                ("AGENTMUX_TICKET".to_string(), ticket_id.to_string()),
+                ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
+                ("AGENTMUX_AGENT".to_string(), to.clone()),
+            ];
+            if let Some(b) = bot {
+                env.extend(crate::harness::for_bot(b).prepare_env(&self.vault, b, &cand.provider_id));
+            } else {
+                env.extend(crate::auth::profile_env(&self.vault, &cand.provider_id));
+            }
+            if allow {
+                if let Ok(git_env) = crate::checkout::worker_git_env() {
+                    env.extend(git_env);
+                }
+            }
+            if crate::providers::family_of(&cand.provider_id) == "gemini" {
+                let (base_m, inline_eff) = cand
+                    .model
+                    .as_deref()
+                    .map(crate::providers::gemini::split_model_thinking)
+                    .unwrap_or(("", None));
+                let eff = inline_eff.or_else(|| {
+                    (!cand.is_fallback)
+                        .then(|| bot.and_then(|b| b.primary_effort.as_deref()))
+                        .flatten()
+                });
+                if let Some(e) = eff.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(p) = crate::providers::gemini::write_thinking_system_settings(
+                        (!base_m.is_empty()).then_some(base_m),
+                        e,
+                        ticket_id,
+                    ) {
+                        env.push((
+                            "GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string(),
+                            p.to_string_lossy().to_string(),
+                        ));
+                    }
+                }
+            }
+
+            let exec_provider = if use_hermes && crate::providers::hermes::binary().is_some() {
+                "hermes"
+            } else {
+                cand.provider_id.as_str()
+            };
+
+            let (outcome, run_id, wake_session) = if cand_wake == "api" {
+                let Some(provider) = crate::providers::get(&cand.provider_id) else {
+                    last_err = format!("unknown provider @{}", cand.provider_id);
+                    if first_failure.is_none() {
+                        first_failure = Some(last_err.clone());
+                    }
+                    if has_more { continue; } else { break; }
+                };
+                let Some(spec) = provider.api_spec(&self.vault, &cand.provider_id, cand.model.as_deref()) else {
+                    last_err = format!("@{} has no active API key or OAuth token", cand.provider_id);
+                    if first_failure.is_none() {
+                        first_failure = Some(last_err.clone());
+                    }
+                    if has_more { continue; } else { break; }
+                };
+                let run = self
+                    .vault
+                    .record_run(ticket_id, &to, if cand.is_fallback { "fallback-api" } else { "api" }, Some(&spec.model), "direct API agentic runner")
+                    .ok();
+                let ctx = CallerCtx {
+                    agent: to.clone(),
+                    cwd: cwd.clone(),
+                    hop: t["hop"].as_i64().unwrap_or(1),
+                    parent: Some(ticket_id.to_string()),
+                };
+                let res = crate::api_runner::run_api_ticket_for_bot(&self, &spec, &ctx, &cwd, &prompt, allow, bot.cloned())
+                    .await
+                    .map(|(txt, usage)| (txt, None, usage, Some(spec.model.clone())));
+                (res, run, None)
+            } else {
+                if let Err(e) = wakers::preflight_auth_with_env(exec_provider, &env).await {
+                    let msg = e.to_string();
+                    if first_failure.is_none() {
+                        first_failure = Some(msg.clone());
+                    }
+                    last_err = msg.clone();
+                    if has_more && is_failover_error(&msg) {
+                        continue;
+                    }
+                    break;
+                }
+                let wake_session = if crate::providers::family_of(exec_provider) == "cursor" {
+                    if crate::providers::cursor::binary().is_some() {
+                        match crate::providers::cursor::Cursor::create_chat_with_env(&cwd, &env).await {
+                            Ok(id) => Some(id),
+                            Err(e) if wakers::is_signed_out(&e.to_string()) => {
+                                let msg = e.to_string();
+                                if first_failure.is_none() {
+                                    first_failure = Some(msg.clone());
+                                }
+                                last_err = msg;
+                                if has_more { continue; } else { break; }
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    crate::resume::owns_fresh_sessions(exec_provider).then(crate::providers::chat_hook::wake_session_id)
+                };
+                if let Some(id) = &wake_session {
+                    env.push(("AGENTMUX_WAKE_SESSION".to_string(), id.clone()));
+                }
+                let run = self
+                    .vault
+                    .record_run(
+                        ticket_id,
+                        &to,
+                        if cand.is_fallback { "fallback-cli" } else { "fresh" },
+                        wake_session.as_deref(),
+                        if cand.is_fallback { "failover from previous provider" } else { "no resumable conversation linked to this thread" },
+                    )
+                    .ok();
+                let res = wakers::run_wake_with_model(
+                    exec_provider,
+                    &prompt,
+                    &cwd,
+                    allow,
+                    restricted,
+                    cand.model.as_deref(),
+                    &env,
+                    Some((&self.vault, "worker_start")),
+                )
+                .await
+                .map(|raw| {
+                    let fam = crate::providers::family_of(exec_provider);
+                    let (txt, jsid, usage) = if fam == "cursor" {
+                        let ((t2, u2), s2) = crate::resume::parse_cursor_json(&raw);
+                        (if t2.is_empty() { raw } else { t2 }, s2, u2)
+                    } else if fam == "hermes" {
+                        let ((t2, u2), s2) = crate::resume::parse_hermes_json(&raw);
+                        (if t2.is_empty() { raw } else { t2 }, s2, u2)
+                    } else {
+                        (raw, None, Value::Null)
+                    };
+                    (txt, jsid, usage, cand.model.clone())
+                });
+                (res, run, wake_session)
+            };
+
+            match outcome {
+                Ok((raw_text, json_sid, usage, used_model)) => {
+                    if let Some(sid) = &snap_id {
+                        let (v2, sid2) = (self.vault.clone(), sid.clone());
+                        if let Ok(Ok(n)) = tokio::task::spawn_blocking(move || crate::snapshot::finalize_post(&v2, &sid2)).await {
+                            if n > 0 {
+                                self.emit("context", json!({"sessionId": t["sessionId"], "roomId": room, "snapshotId": sid, "changedFiles": n}));
+                            }
+                        }
+                    }
+                    let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, ticket_id));
+                    let run_check = self.vault.setting("worktree.run_project_check").ok().flatten().as_deref() != Some("off");
+                    let check = match (&checkout, &files) {
+                        (Some(co), Some(f)) if run_check && !f.is_empty() => {
+                            let (co, f) = (co.path.clone(), f.clone());
+                            let c = crate::checkout::Checkout { path: co, branch: checkout.as_ref().unwrap().branch.clone(), env: vec![] };
+                            tokio::task::spawn_blocking(move || crate::checkout::project_check(&c, &f)).await.ok().flatten()
+                        }
+                        _ => None,
+                    };
+                    let mut worktree = checkout.as_ref().map(|co| json!({"worktree": co.path, "branch": co.branch, "filesChanged": files,
+                        "projectCheck": check.as_ref().map(|(ok, out)| json!({"passed": ok, "output": out}))}));
+
+                    let fallback_meta = if cand.is_fallback {
+                        Some(json!({
+                            "fallbackFrom": primary_prov,
+                            "fallbackReason": first_failure.as_deref().unwrap_or("primary unavailable"),
+                            "usedProvider": cand.provider_id,
+                            "usedModel": used_model,
+                            "harness": bot.map(|b| b.harness.as_str()).unwrap_or("native"),
+                        }))
+                    } else {
+                        None
+                    };
+
+                    if let Some(run) = run_id {
+                        let mut meta = worktree.take().unwrap_or(Value::Null);
+                        if !usage.is_null() {
+                            if let Some(obj) = meta.as_object_mut() {
+                                obj.insert("usage".into(), usage);
+                            } else {
+                                meta = usage;
+                            }
+                        }
+                        if let Some(fm) = &fallback_meta {
+                            if let Some(obj) = meta.as_object_mut() {
+                                obj.insert("fallback".into(), fm.clone());
+                            } else {
+                                meta = json!({"fallback": fm});
+                            }
+                        }
+                        let _ = self.vault.end_run(run, true, &meta);
+                    }
+                    if !cand.is_fallback {
+                        if let Some(id) = json_sid.as_deref().or(wake_session.as_deref()) {
+                            let _ = self.vault.link_native(&to, id, &ws, t["sessionId"].as_str().unwrap_or(""));
+                        }
+                    }
+                    let (mut text, mut result) = crate::brief::parse_result(&raw_text);
+                    if let Some((false, out)) = &check {
+                        text.push_str(&format!("\n\n⚠ The project's check (.agentmux/check) failed on these changes:\n{out}"));
+                        if let Some(r) = result.as_mut() {
+                            r["outcome"] = json!("partial");
+                            r["summary"] = json!(format!("{} (project check failed)", r["summary"].as_str().unwrap_or("")));
+                        }
+                    }
+                    let _ = self.finish_with_result_meta(ticket_id, "answered", &text, None, &[], result, fallback_meta.as_ref());
+                    return;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if first_failure.is_none() {
+                        first_failure = Some(msg.clone());
+                    }
+                    last_err = msg.clone();
+                    if let Some(run) = run_id {
+                        let _ = self.vault.end_run(run, false, &json!({"error": crate::memory::clip(&msg, 300)}));
+                    }
+                    if has_more && is_failover_error(&msg) {
+                        tracing::warn!("@{to} candidate '{}' failed ({msg}), failing over to next candidate", cand.provider_id);
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(sid) = &snap_id {
+            let (v2, sid2) = (self.vault.clone(), sid.clone());
+            let _ = tokio::task::spawn_blocking(move || crate::snapshot::finalize_post(&v2, &sid2)).await;
+        }
+        if let Some(co) = &checkout {
+            let _ = crate::checkout::finish(&self.vault, co, ticket_id);
+        }
+        let _ = self.finish(ticket_id, "failed", if last_err.is_empty() { "all candidates failed" } else { &last_err }, None);
+    }
+
+    /// Deliver a ticket into the recipient's linked conversation by resuming it. True when the
+    /// ticket was answered this way; false (with the reason on the run) to fall back to the normal path.
+    async fn run_resumed_with(
+        self: &Arc<Self>,
+        ticket_id: &str,
+        t: &Value,
+        link: &crate::resume::Link,
+        provider_id: &str,
+        bot: Option<&crate::bots::BotConfig>,
+    ) -> bool {
+        let to = link.agent.as_str();
+        let from = t["from"].as_str().unwrap_or("");
+        let room = t["roomId"].as_str().unwrap_or("");
+        let r = self.vault.room(room).ok().flatten().unwrap_or(json!({}));
+        let (allow, _restricted) = self.ticket_permissions(t, &r);
+        let thread = self.vault.session_title(t["sessionId"].as_str().unwrap_or("")).ok().flatten().unwrap_or_default();
+        let delta = crate::brief::build_delta(&self.vault, t, &r).ok().flatten();
+        let mut prompt = crate::resume::prompt_with_delta(t, &thread, !allow, delta.as_deref());
+        if let Some(b) = bot {
+            let persona = crate::bots::prompt_section(b);
+            if !persona.is_empty() {
+                prompt = format!("{persona}\n\n{prompt}");
+            }
+        }
+        let ws = r["workspacePath"].as_str().unwrap_or(".").to_string();
+        let base_cwd = if Path::new(&link.cwd).is_dir() { link.cwd.clone() } else { ws.clone() };
+        let mut env = vec![
+            ("AGENTMUX_TICKET".to_string(), ticket_id.to_string()),
+            ("AGENTMUX_HOP".to_string(), t["hop"].as_i64().unwrap_or(1).to_string()),
+            ("AGENTMUX_AGENT".to_string(), to.to_string()),
+        ];
+        env.extend(crate::auth::profile_env(&self.vault, provider_id));
+        let (mut cwd, mut checkout) = (base_cwd.clone(), None);
+        if allow {
+            if let Ok(git_env) = crate::checkout::worker_git_env() {
+                env.extend(git_env);
+            }
+            if self.wants_worktree(t) {
+                let lease = config::wake_timeout_secs() as i64 + 120;
+                match crate::checkout::prepare(&self.vault, t["sessionId"].as_str().unwrap_or(""), &ws, ticket_id, lease) {
+                    Ok(Some(co)) => {
+                        cwd = co.path.to_string_lossy().to_string();
+                        prompt.push_str(&format!(
+                            "\n(You are working in this thread's own git worktree, {} on branch {}. Your changes stay there for the developer to review and commit: don't commit or push.)\n",
+                            co.path.display(),
+                            co.branch
+                        ));
+                        checkout = Some(co);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = self.finish(ticket_id, "failed", &format!("couldn't prepare a worktree for this run: {e}"), None);
+                        return true;
+                    }
+                }
+            } else {
+                prompt.push_str("\n(You are editing in-place in the room workspace. AgentMux snapshots your changes for review in Changes: NEVER run git commit or git push — leave all edits unstaged.)\n");
             }
         }
         let mut effective_link = link.clone();
         effective_link.cwd = cwd.clone();
+        effective_link.agent = provider_id.to_string();
+        let role_key = if allow { "execute" } else { "plan" };
         let model_owned = t["model"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(String::from)
+            .or_else(|| bot.and_then(|b| format_model_effort(b.primary_model.as_deref(), b.primary_effort.as_deref())))
             .or_else(|| {
-                let role = if allow { "execute" } else { "plan" };
-                self.vault.setting(&format!("model.{to}.{role}")).ok().flatten().filter(|s| !s.trim().is_empty())
+                self.vault.setting(&format!("model.{provider_id}.{role_key}")).ok().flatten().filter(|s| !s.trim().is_empty())
             });
+        if crate::providers::family_of(provider_id) == "gemini" {
+            let (base_m, inline_eff) = model_owned
+                .as_deref()
+                .map(crate::providers::gemini::split_model_thinking)
+                .unwrap_or(("", None));
+            let eff = inline_eff.or_else(|| bot.and_then(|b| b.primary_effort.as_deref()));
+            if let Some(e) = eff.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(p) = crate::providers::gemini::write_thinking_system_settings(
+                    (!base_m.is_empty()).then_some(base_m),
+                    e,
+                    ticket_id,
+                ) {
+                    env.push((
+                        "GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string(),
+                        p.to_string_lossy().to_string(),
+                    ));
+                }
+            }
+        }
         let Some(spec) = crate::resume::spec(&effective_link, &prompt, allow, model_owned.as_deref()) else {
             if let Some(co) = &checkout {
                 let _ = crate::checkout::finish(&self.vault, co, ticket_id);
@@ -1136,7 +1527,35 @@ impl Core {
         };
         let _ = self.vault.set_ticket_status(ticket_id, "running");
         self.emit("ticket", json!({"id": ticket_id, "status": "running", "from": from, "to": to, "room": room, "resumed": link.native_id}));
-        let outcome = wakers::run_spec(to, spec, &cwd, &env, Some((&self.vault, "worker_start"))).await;
+        let snap_mode = if checkout.is_some() { "worktree" } else { "inplace" };
+        let snap_id = if allow {
+            let (v2, sess2, tid2, to2, mode2, ws2, wt2) = (
+                self.vault.clone(),
+                t["sessionId"].as_str().unwrap_or("").to_string(),
+                ticket_id.to_string(),
+                to.to_string(),
+                snap_mode.to_string(),
+                ws.clone(),
+                checkout.as_ref().map(|c| c.path.clone()),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::snapshot::capture_pre(&v2, &sess2, &tid2, &to2, &mode2, &ws2, wt2.as_deref()).ok().flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let outcome = wakers::run_spec(provider_id, spec, &cwd, &env, Some((&self.vault, "worker_start"))).await;
+        if let Some(sid) = &snap_id {
+            let (v2, sid2) = (self.vault.clone(), sid.clone());
+            if let Ok(Ok(n)) = tokio::task::spawn_blocking(move || crate::snapshot::finalize_post(&v2, &sid2)).await {
+                if n > 0 {
+                    self.emit("context", json!({"sessionId": t["sessionId"], "roomId": room, "snapshotId": sid, "changedFiles": n}));
+                }
+            }
+        }
         let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, ticket_id));
         let run_check = self.vault.setting("worktree.run_project_check").ok().flatten().as_deref() != Some("off");
         let check = match (&checkout, &files) {
@@ -1151,7 +1570,7 @@ impl Core {
             "projectCheck": check.as_ref().map(|(ok, out)| json!({"passed": ok, "output": out}))}));
         match outcome {
             Ok(out) => {
-                let (text, usage) = crate::resume::parse(to, &out);
+                let (text, usage) = crate::resume::parse(provider_id, &out);
                 if text.trim().is_empty() {
                     let _ = self.vault.end_run(run, false, &usage);
                     let _ = self.vault.set_ticket_status(ticket_id, "pending");
@@ -1180,8 +1599,6 @@ impl Core {
                 true
             }
             Err(e) => {
-                // Codex refuses a second writer while its app has the conversation open: not an
-                // error, just "in use" (the question goes the normal way, e.g. the inbox).
                 let msg = e.to_string();
                 if msg.contains("active writer") {
                     let _ = self.vault.update_run(run, "skipped-resume", "the Codex app has this conversation open (it allows one writer at a time)");
@@ -1197,7 +1614,12 @@ impl Core {
 
     /// Would a ticket to `agent` in `session` be delivered into its linked conversation right now?
     pub fn resumable(&self, agent: &str, session: &str) -> bool {
-        crate::resume::supports(agent) && self.vault.native_for(agent, session).ok().flatten().is_some_and(|l| crate::resume::check(&self.vault, &l).is_ok())
+        let prov = self.vault.resolve_bot(agent).ok().flatten().map(|b| b.primary_provider).unwrap_or_else(|| agent.to_string());
+        crate::resume::supports(&prov) && self.vault.native_for(agent, session).ok().flatten().is_some_and(|l| {
+            let mut cl = l;
+            cl.agent = prov.clone();
+            crate::resume::check(&self.vault, &cl).is_ok()
+        })
     }
 
     /// Learn which Codex conversation an agent is: after it answered (or asked) `ticket`, that id is
@@ -1301,6 +1723,7 @@ impl Core {
 
     /// Run a direct HTTP API / Subscription provider (`nous`, `deepseek`, `minimax`, `openrouter`, `zai`, `kimi`)
     /// through the shared Native Rust Agentic Runner (`api_runner.rs`).
+    #[allow(dead_code)]
     async fn wake_api(self: &Arc<Self>, ticket_id: &str, t: &Value) {
         let to = t["to"].as_str().unwrap_or("").to_string();
         let from = t["from"].as_str().unwrap_or("").to_string();
@@ -1367,6 +1790,26 @@ impl Core {
             .vault
             .record_run(ticket_id, &to, "api", Some(&spec.model), "direct API agentic runner")
             .ok();
+        let snap_mode = if checkout.is_some() { "worktree" } else { "inplace" };
+        let snap_id = if allow {
+            let (v2, sess2, tid2, to2, mode2, ws2, wt2) = (
+                self.vault.clone(),
+                t["sessionId"].as_str().unwrap_or("").to_string(),
+                ticket_id.to_string(),
+                to.clone(),
+                snap_mode.to_string(),
+                base_ws.clone(),
+                checkout.as_ref().map(|c| c.path.clone()),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::snapshot::capture_pre(&v2, &sess2, &tid2, &to2, &mode2, &ws2, wt2.as_deref()).ok().flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let ctx = CallerCtx {
             agent: to.clone(),
             cwd: cwd.clone(),
@@ -1374,6 +1817,14 @@ impl Core {
             parent: Some(ticket_id.to_string()),
         };
         let outcome = crate::api_runner::run_api_ticket(self, &spec, &ctx, &cwd, &prompt, allow).await;
+        if let Some(sid) = &snap_id {
+            let (v2, sid2) = (self.vault.clone(), sid.clone());
+            if let Ok(Ok(n)) = tokio::task::spawn_blocking(move || crate::snapshot::finalize_post(&v2, &sid2)).await {
+                if n > 0 {
+                    self.emit("context", json!({"sessionId": t["sessionId"], "roomId": room_id, "snapshotId": sid, "changedFiles": n}));
+                }
+            }
+        }
         let files = checkout.as_ref().map(|co| crate::checkout::finish(&self.vault, co, ticket_id));
         let run_check = self.vault.setting("worktree.run_project_check").ok().flatten().as_deref() != Some("off");
         let check = match (&checkout, &files) {
@@ -1439,6 +1890,19 @@ impl Core {
     /// one, an answer is recorded as `reported` (an agent said so; never "tested"), a failure as
     /// `error`; an expiry records nothing. The result lands in the same transaction as the answer.
     pub fn finish_with_result(self: &Arc<Self>, ticket_id: &str, status: &str, text: &str, code: Option<&str>, attachments: &[String], result: Option<Value>) -> Result<bool> {
+        self.finish_with_result_meta(ticket_id, status, text, code, attachments, result, None)
+    }
+
+    pub fn finish_with_result_meta(
+        self: &Arc<Self>,
+        ticket_id: &str,
+        status: &str,
+        text: &str,
+        code: Option<&str>,
+        attachments: &[String],
+        result: Option<Value>,
+        fallback_meta: Option<&Value>,
+    ) -> Result<bool> {
         let result = match (status, result) {
             ("answered", Some(r)) => Some(r),
             ("answered", None) => Some(json!({"outcome": "unknown", "verification": "reported", "summary": crate::memory::clip(text, 300)})),
@@ -1470,7 +1934,7 @@ impl Core {
             _ => format!("@{to} could not answer: {text}"),
         };
         let msg_model = t["model"].as_str().filter(|_| status == "answered");
-        let msg = self.vault.add_message_with_model(&sess, &room, sender, Some(&from), kind, &body, code, Some(ticket_id), msg_model)?;
+        let msg = self.vault.add_message_with_meta(&sess, &room, sender, Some(&from), kind, &body, code, Some(ticket_id), msg_model, fallback_meta)?;
         if let Some(mid) = msg["id"].as_str() {
             crate::media::link(&self.vault, attachments, mid)?;
         }
@@ -1480,6 +1944,7 @@ impl Core {
                 self.emit("ui_state", json!({"messageId": mid, "blockIndex": bidx, "status": ui_status, "ticketId": ticket_id, "sessionId": sess}));
             }
         }
+        self.settle_plan_for_ticket(ticket_id, status, &t, result.as_ref());
         if status == "answered" && t["planMode"] == true && !self.vault.plan_exists_for_ticket(ticket_id).unwrap_or(false) {
             let topic_hint = self.vault.session_title(&sess).ok().flatten();
             if let Some(ext) = crate::plans::extract_plan_from_reply(text, topic_hint.as_deref()) {
@@ -1515,6 +1980,12 @@ impl Core {
         let _ = self.vault.export_markdown(&room);
         self.notifier(ticket_id).notify_waiters();
         if matches!(status, "answered" | "failed") {
+            let effective_outcome = result
+                .as_ref()
+                .and_then(|r| r.get("outcome").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty() && *s != "unknown")
+                .unwrap_or(status);
+            crate::routines::on_ticket_finished(self, ticket_id, effective_outcome, &to);
             if let Err(e) = self.note_answer_back(ticket_id, status, text) {
                 tracing::warn!("couldn't link the answer to note {ticket_id} back to its thread: {e}");
             }
@@ -1875,12 +2346,26 @@ impl Core {
                 Err(_) => return Ok(()), // Let decision/resolve_agent_in produce the structured ambiguity/unknown error.
             }
         };
-        let h = crate::providers::ping_health(&self.vault, &resolved, false).await?;
+        let bot = self.vault.resolve_bot(&resolved).ok().flatten();
+        let primary_id = bot.as_ref().map(|b| b.primary_provider.as_str()).unwrap_or(&resolved);
+        let h = crate::providers::ping_health(&self.vault, primary_id, false).await?;
         self.emit("health", serde_json::to_value(&h)?);
-        if !h.reachable {
-            bail!("@{} is {} — {}", h.agent, h.status.replace('_', " "), h.detail);
+        if h.reachable {
+            return Ok(());
         }
-        Ok(())
+        // If the Bot has fallback providers configured and at least one is reachable, allow ticket
+        // creation so the failover engine automatically routes to the healthy fallback.
+        if let Some(b) = &bot {
+            for fb in &b.fallbacks {
+                if let Ok(fh) = crate::providers::ping_health(&self.vault, &fb.provider_id, false).await {
+                    self.emit("health", serde_json::to_value(&fh)?);
+                    if fh.reachable {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        bail!("@{} is {} — {}", h.agent, h.status.replace('_', " "), h.detail);
     }
 
     /// Cancel an open (`pending` or `running`) ticket stuck waiting on an agent.
@@ -2285,21 +2770,38 @@ impl Core {
             })
             .ok_or_else(|| anyhow!("select an agent to execute this plan"))?;
 
+        let bot_cfg = self.vault.resolve_bot(&target).ok().flatten();
         let raw_model = model
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| plan["model"].as_str().map(String::from));
+            .or_else(|| plan["model"].as_str().map(String::from))
+            .or_else(|| bot_cfg.as_ref().and_then(|b| b.primary_model.clone()));
         let effort = reasoning_effort
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| plan["reasoningEffort"].as_str().map(String::from));
+            .or_else(|| plan["reasoningEffort"].as_str().map(String::from))
+            .or_else(|| bot_cfg.as_ref().and_then(|b| b.primary_effort.clone()));
         let full_model = match (raw_model.as_deref(), effort.as_deref()) {
             (Some(m), Some(e)) if !m.contains('@') => Some(format!("{m}@{e}")),
             (Some(m), _) => Some(m.to_string()),
             (None, _) => None,
         };
+
+        let exec_mode = match mode {
+            "worktree" | "inplace" | "review" => mode,
+            _ => bail!("invalid execution mode '{mode}' (expected worktree, inplace, or review)"),
+        };
+        if let Some(b) = &bot_cfg {
+            if !b.can_edit && exec_mode != "review" {
+                bail!(
+                    "Bot '{}' (role: {}) is mechanically locked read-only; switch to Review mode or enable 'Can edit files' in Bot settings.",
+                    b.name,
+                    b.role
+                );
+            }
+        }
 
         let mut patch = json!({
             "agent": target,
@@ -2312,10 +2814,6 @@ impl Core {
         }
         let updated_plan = self.vault.update_plan(plan_id, &patch)?;
 
-        let exec_mode = match mode {
-            "worktree" | "inplace" | "review" => mode,
-            _ => bail!("invalid execution mode '{mode}' (expected worktree, inplace, or review)"),
-        };
         let (read_only, approved, approval_state, wt_info) = match exec_mode {
             "worktree" => {
                 if ws.trim().is_empty() {
@@ -2333,7 +2831,7 @@ impl Core {
                 if r["allowEdits"].as_bool() != Some(true) {
                     bail!("in-place execution is disabled for this room (enable 'Allow edits' in Details or use Worktree mode)");
                 }
-                self.vault.set_approval(&sess, "approved_inplace", None, None, Some(&ws), Some(&ctx.agent))?;
+                self.vault.set_approval(&sess, "approved_inplace", None, None, None, Some(&ctx.agent))?;
                 (false, true, "approved_inplace", None)
             }
             _ => (true, false, "plan_only", None),
@@ -2429,15 +2927,68 @@ impl Core {
             }));
         }
         let t = self.wait_ticket(&ticket, wait_s).await?;
-        let next_status = if t["status"] == "answered" { "completed" } else if t["status"] == "failed" { "failed" } else { "executing" };
-        let _ = self.vault.update_plan(plan_id, &json!({"status": next_status}));
-        self.emit("plan", json!({"sessionId": sess, "planId": plan_id, "action": next_status}));
+        let settled_plan = self.vault.get_plan(plan_id).ok().flatten();
         Ok(json!({
             "status": t["status"],
             "ticket": ticket,
             "planId": plan_id,
+            "plan": settled_plan,
             "answer": t["answer"],
         }))
+    }
+
+    /// Reconcile any executing plan bound to `ticket_id` once its run finishes.
+    /// Agents running with older MCP binaries (or finishing in chat without calling `mux_update_plan`)
+    /// would otherwise leave `am_plan.status == "executing"` and todos stuck in `pending`.
+    fn settle_plan_for_ticket(&self, ticket_id: &str, status: &str, t: &Value, result: Option<&Value>) {
+        let Ok(plans) = self.vault.plans_for_ticket(ticket_id) else {
+            return;
+        };
+        let sess = t["sessionId"].as_str().unwrap_or("");
+        let read_only = t["readOnly"].as_bool() == Some(true);
+        let outcome = result.and_then(|r| r["outcome"].as_str());
+        for plan in plans {
+            if plan["status"].as_str() != Some("executing") {
+                continue;
+            }
+            let Some(pid) = plan["id"].as_str() else { continue };
+            let mut patch = serde_json::Map::new();
+            let next_status = if read_only {
+                if status == "answered" { "ready" } else { "failed" }
+            } else if status != "answered" || matches!(outcome, Some("failed" | "error")) {
+                "failed"
+            } else if outcome == Some("partial") {
+                "ready"
+            } else {
+                // Execution completed cleanly: mark any still-pending/in-progress todos as completed.
+                if let Some(todos) = plan["todos"].as_array() {
+                    let updates: Vec<Value> = todos
+                        .iter()
+                        .filter_map(|td| {
+                            let id = td["id"].as_str()?;
+                            let st = td["status"].as_str().unwrap_or("pending");
+                            if matches!(st, "pending" | "in_progress") {
+                                Some(json!({"id": id, "status": "completed"}))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !updates.is_empty() {
+                        patch.insert("todoStatus".to_string(), Value::Array(updates));
+                    }
+                }
+                "completed"
+            };
+            patch.insert("status".to_string(), json!(next_status));
+            if self.vault.update_plan(pid, &Value::Object(patch)).is_ok() {
+                self.emit("plan", json!({
+                    "sessionId": sess,
+                    "planId": pid,
+                    "action": next_status,
+                }));
+            }
+        }
     }
 
     /// Record answers (or skips) for a plan's open clarification questions, persist `.plan.md`,

@@ -125,6 +125,7 @@ fn get_overview(state: State<'_, AppState>) -> Result<Value, String> {
         "socket": config::socket_path().to_string_lossy(),
         "home": config::home().to_string_lossy(),
         "providers": core.vault.providers().map_err(err)?,
+        "bots": core.vault.list_bots().map_err(err)?,
         "catalog": agentmux_core::providers::catalog(),
         "rooms": rooms,
     }))
@@ -223,9 +224,18 @@ async fn check_provider_health(
 ) -> Result<Value, String> {
     let force = refresh.unwrap_or(false);
     if let Some(id) = agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let one = agentmux_core::providers::ping_health(&state.core.vault, id, force)
+        let target_prov = state
+            .core
+            .vault
+            .resolve_bot(id)
+            .ok()
+            .flatten()
+            .map(|b| b.primary_provider)
+            .unwrap_or_else(|| id.to_string());
+        let mut one = agentmux_core::providers::ping_health(&state.core.vault, &target_prov, force)
             .await
             .map_err(err)?;
+        one.agent = id.to_string();
         let _ = state.core.emit("health", serde_json::to_value(&one).unwrap_or(Value::Null));
         serde_json::to_value(vec![one]).map_err(err)
     } else {
@@ -268,10 +278,119 @@ fn save_ui_state(
 }
 
 #[tauri::command]
-async fn list_agent_models(agent: String) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || agentmux_core::providers::list_models(&agent))
+async fn list_agent_models(state: State<'_, AppState>, agent: String) -> Result<Value, String> {
+    let resolved = state
+        .core
+        .vault
+        .resolve_bot(&agent)
+        .ok()
+        .flatten()
+        .map(|b| b.primary_provider)
+        .unwrap_or_else(|| agent.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut v = agentmux_core::providers::list_models(&resolved);
+        if v.is_object() {
+            v["agent"] = json!(agent);
+        }
+        v
+    })
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+fn list_bots(state: State<'_, AppState>) -> Result<Value, String> {
+    let bots = state.core.vault.list_bots().map_err(err)?;
+    serde_json::to_value(bots).map_err(err)
+}
+
+#[tauri::command]
+fn get_bot(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let bot = state.core.vault.get_bot(&id).map_err(err)?;
+    serde_json::to_value(bot).map_err(err)
+}
+
+#[tauri::command]
+fn create_bot(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let bot = state.core.vault.create_bot(&payload).map_err(err)?;
+    state.core.emit("bot", json!({"action": "created", "id": bot.id}));
+    serde_json::to_value(bot).map_err(err)
+}
+
+#[tauri::command]
+fn update_bot(state: State<'_, AppState>, id: String, patch: Value) -> Result<Value, String> {
+    let bot = state.core.vault.update_bot(&id, &patch).map_err(err)?;
+    state.core.emit("bot", json!({"action": "updated", "id": bot.id}));
+    serde_json::to_value(bot).map_err(err)
+}
+
+#[tauri::command]
+fn delete_bot(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let ok = state.core.vault.delete_bot(&id).map_err(err)?;
+    if ok {
+        state.core.emit("bot", json!({"action": "deleted", "id": id}));
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+fn duplicate_bot(state: State<'_, AppState>, id: String, name: Option<String>) -> Result<Value, String> {
+    let bot = state.core.vault.duplicate_bot(&id, name.as_deref()).map_err(err)?;
+    state.core.emit("bot", json!({"action": "created", "id": bot.id}));
+    serde_json::to_value(bot).map_err(err)
+}
+
+#[tauri::command]
+fn get_bot_files(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let bot = state
+        .core
+        .vault
+        .get_bot(&id)
+        .map_err(err)?
+        .ok_or_else(|| format!("unknown bot '{id}'"))?;
+    let files = agentmux_core::bots::ensure_bot_files(&bot).map_err(err)?;
+    serde_json::to_value(files).map_err(err)
+}
+
+#[tauri::command]
+fn save_bot_files(
+    state: State<'_, AppState>,
+    id: String,
+    soul_md: Option<String>,
+    rules_md: Option<String>,
+    memory_md: Option<String>,
+) -> Result<Value, String> {
+    let bot = state
+        .core
+        .vault
+        .get_bot(&id)
+        .map_err(err)?
+        .ok_or_else(|| format!("unknown bot '{id}'"))?;
+    let files = agentmux_core::bots::save_bot_files(
+        &state.core.vault,
+        &bot,
+        soul_md.as_deref(),
+        rules_md.as_deref(),
+        memory_md.as_deref(),
+    )
+    .map_err(err)?;
+    state.core.emit("bot", json!({"action": "files_updated", "id": id}));
+    serde_json::to_value(files).map_err(err)
+}
+
+#[tauri::command]
+async fn compress_bot_memory(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let bot = state
+        .core
+        .vault
+        .get_bot(&id)
+        .map_err(err)?
+        .ok_or_else(|| format!("unknown bot '{id}'"))?;
+    let res = agentmux_core::harness::compress_bot_memory(&state.core.vault, &bot)
         .await
-        .map_err(err)
+        .map_err(err)?;
+    state.core.emit("bot", json!({"action": "memory_compressed", "id": id}));
+    Ok(res)
 }
 
 #[tauri::command]
@@ -687,6 +806,20 @@ async fn get_thread_diff(state: State<'_, AppState>, session: String) -> Result<
 }
 
 #[tauri::command]
+async fn get_thread_file_contents(
+    state: State<'_, AppState>,
+    session: String,
+    repo: String,
+    path: String,
+) -> Result<Value, String> {
+    let v = state.core.vault.clone();
+    tokio::task::spawn_blocking(move || agentmux_core::worktree::read_file_pair(&v, &session, &repo, &path))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn review_worktree_file(
     state: State<'_, AppState>,
     session: String,
@@ -737,6 +870,57 @@ async fn review_worktree_all(
         .map_err(err)?
         .map_err(err)?;
     state.core.emit("context", json!({"session": session}));
+    Ok(res)
+}
+
+#[tauri::command]
+async fn commit_thread_repo(
+    state: State<'_, AppState>,
+    session: String,
+    repo: String,
+    message: String,
+    files: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let core = state.core.clone();
+    let sess = session.clone();
+    let res = tokio::task::spawn_blocking(move || agentmux_core::worktree::commit_repo(&core.vault, &sess, &repo, &message, files))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    state.core.emit("context", json!({"session": session}));
+    Ok(res)
+}
+
+#[tauri::command]
+async fn push_thread_repo(
+    state: State<'_, AppState>,
+    session: String,
+    repo: String,
+) -> Result<Value, String> {
+    let core = state.core.clone();
+    let sess = session.clone();
+    let res = tokio::task::spawn_blocking(move || agentmux_core::worktree::push_repo(&core.vault, &sess, &repo))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    state.core.emit("context", json!({"session": session}));
+    Ok(res)
+}
+
+#[tauri::command]
+async fn rewind_thread_snapshot(
+    state: State<'_, AppState>,
+    session: String,
+    snapshot_id: String,
+) -> Result<Value, String> {
+    let core = state.core.clone();
+    let sess = session.clone();
+    let res = tokio::task::spawn_blocking(move || agentmux_core::worktree::rewind_snapshot(&core.vault, &sess, &snapshot_id))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    state.core.emit("context", json!({"session": session}));
+    state.core.emit("plan", json!({"sessionId": session, "action": "rewound"}));
     Ok(res)
 }
 
@@ -934,6 +1118,12 @@ fn save_vault_file(filename: String, content: String) -> Result<(), String> {
 async fn mcp_rpc(state: State<'_, AppState>, request: Value, cwd: Option<String>) -> Result<Value, String> {
     let cwd = cwd.unwrap_or_else(|| config::home().to_string_lossy().to_string());
     Ok(mcp::handle(&state.core, &user_ctx(&cwd), request).await.unwrap_or(Value::Null))
+}
+
+#[tauri::command]
+async fn rpc_invoke(state: State<'_, AppState>, cmd: String, args: Value) -> Result<Value, String> {
+    let d = state.daemon.lock().unwrap().clone();
+    agentmux_core::rpc::dispatch(&state.core, Some(&state.gateway), &d, &cmd, args).await
 }
 
 fn bot(agent: Option<String>) -> String {
@@ -1487,6 +1677,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            config::migrate_legacy_home_if_needed();
             let core = Core::new()?;
             let paused = config::is_paused();
             let status = Arc::new(Mutex::new(if paused { "off" } else { "embedded" }.to_string()));
@@ -1518,7 +1709,14 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = sw.start().await {
                         let m = e.to_string();
-                        *st.lock().unwrap() = if m.contains("already running") { "external".into() } else { format!("error: {m}") };
+                        if m.contains("already running") && daemon::take_over_if_stale().await {
+                            if let Err(e2) = sw.start().await {
+                                let m2 = e2.to_string();
+                                *st.lock().unwrap() = if m2.contains("already running") { "external".into() } else { format!("error: {m2}") };
+                            }
+                        } else {
+                            *st.lock().unwrap() = if m.contains("already running") { "external".into() } else { format!("error: {m}") };
+                        }
                     }
                 });
             }
@@ -1616,6 +1814,14 @@ pub fn run() {
                 }
             });
 
+            // 24/7 Routine scheduler (runs in Desktop only while embedded daemon owns the socket).
+            let core5 = core.clone();
+            let status5 = status.clone();
+            tauri::async_runtime::spawn(agentmux_core::routines::scheduler_loop(core5, move || {
+                status5.lock().unwrap().as_str() == "embedded"
+            }));
+            tauri::async_runtime::spawn(agentmux_core::browser::idle_reaper_loop(core.clone()));
+
             // Automatic sync: about 2 minutes after launch, then every 15 minutes, only when switched on.
             let core3 = core.clone();
             tauri::async_runtime::spawn(async move {
@@ -1633,7 +1839,7 @@ pub fn run() {
 
             TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("AgentMux")
+                .tooltip("MeshBot")
                 .on_menu_event(|app, ev| tray::on_event(app, ev.id.as_ref()))
                 .build(app)?;
 
@@ -1658,6 +1864,15 @@ pub fn run() {
             get_overview,
             detect_providers,
             list_agent_models,
+            list_bots,
+            get_bot,
+            create_bot,
+            update_bot,
+            delete_bot,
+            duplicate_bot,
+            get_bot_files,
+            save_bot_files,
+            compress_bot_memory,
             get_provider_usage,
             check_provider_health,
             cancel_ticket,
@@ -1700,9 +1915,13 @@ pub fn run() {
             get_thread_approval,
             approve_thread,
             get_thread_diff,
+            get_thread_file_contents,
             review_worktree_file,
             review_worktree_hunk,
             review_worktree_all,
+            commit_thread_repo,
+            push_thread_repo,
+            rewind_thread_snapshot,
             get_handoff_brief,
             thread_summary,
             room_brief,
@@ -1772,6 +1991,7 @@ pub fn run() {
             check_update,
             install_update,
             gateway_rotate_token,
+            rpc_invoke,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AgentMux")

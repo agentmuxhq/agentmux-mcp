@@ -98,6 +98,7 @@ export function DialogHost() {
           {req.kind === "prompt" && (
             <input
               ref={input}
+              data-testid="dialog-prompt-input"
               autoFocus
               value={text}
               placeholder={req.placeholder ?? req.mustMatch}

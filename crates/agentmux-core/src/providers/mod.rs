@@ -958,40 +958,127 @@ fn read_codex_models() -> (Vec<Value>, Option<String>, &'static str, Option<Stri
     (models, default_model, source, None)
 }
 
+fn gemini_thinking_levels(id: &str) -> (Vec<Value>, Option<&'static str>) {
+    let low = id.to_lowercase();
+    if low.contains("flash-lite") {
+        return (vec![], None);
+    }
+    let mk = |eff: &str, lbl: &str| {
+        json!({
+            "id": eff,
+            "label": lbl,
+            "modelId": format!("{id}@{eff}"),
+        })
+    };
+    if low.starts_with("gemini-2.5") {
+        let mut lvls = vec![];
+        if !low.contains("pro") {
+            lvls.push(mk("off", "Off (0)"));
+        }
+        lvls.push(mk("low", "Low (2k)"));
+        lvls.push(mk("medium", "Medium (8k)"));
+        lvls.push(mk("high", "High (24k)"));
+        lvls.push(mk("dynamic", "Dynamic"));
+        return (lvls, Some("dynamic"));
+    }
+    (
+        vec![
+            mk("low", "Low"),
+            mk("medium", "Medium"),
+            mk("high", "High"),
+        ],
+        Some("high"),
+    )
+}
+
+fn push_gemini_model(list: &mut Vec<Value>, id: &str, label: &str) {
+    let id = id.trim();
+    if id.is_empty() || list.iter().any(|x| x["id"] == id) {
+        return;
+    }
+    let lbl = if label.trim().is_empty() { id } else { label.trim() };
+    let (levels, def) = gemini_thinking_levels(id);
+    let mut item = json!({"id": id, "label": lbl});
+    if !levels.is_empty() {
+        item["defaultReasoningLevel"] = json!(def);
+        item["reasoningLevels"] = json!(levels);
+    }
+    list.push(item);
+}
+
+fn run_cmd_with_timeout(bin: &Path, args: &[&str], timeout: std::time::Duration) -> Option<String> {
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .env("PATH", crate::wakers::spawn_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 fn read_gemini_models() -> (Vec<Value>, Option<String>, &'static str, Option<String>) {
+    static GEMINI_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, (Vec<Value>, Option<String>, &'static str, Option<String>))>>,
+    > = std::sync::OnceLock::new();
+    let cache = GEMINI_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((at, val)) = cache.lock().unwrap().as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(300) {
+            return val.clone();
+        }
+    }
+
     let mut models = vec![];
     let mut default_model: Option<String> = None;
     let mut source = "preset";
 
-    // 1. Live `gemini --list-models` if installed.
+    // 1. Live `gemini --list-models` if installed (bounded to 6s so modals never stall).
     if let Some(bin) = crate::wakers::find_bin("gemini") {
-        if let Ok(out) = std::process::Command::new(&bin)
-            .arg("--list-models")
-            .env("PATH", crate::wakers::spawn_path())
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let raw = crate::wakers::strip_ansi(&String::from_utf8_lossy(&out.stdout));
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    // Model headers are non-indented lines like `gemini-3.1-pro-preview-customtools (gemini-3.1-pro-preview)`
-                    if line.starts_with(' ') || line.starts_with('\t') || trimmed.is_empty() || trimmed.starts_with("Available ") {
-                        continue;
-                    }
-                    let id = trimmed.split_whitespace().next().unwrap_or("");
-                    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
-                        continue;
-                    }
-                    let label = trimmed
-                        .strip_prefix(id)
-                        .map(str::trim)
-                        .and_then(|rest| rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(id);
-                    push_model(&mut models, id, label);
-                    source = "live";
+        if let Some(stdout_raw) = run_cmd_with_timeout(&bin, &["--list-models"], std::time::Duration::from_secs(6)) {
+            let raw = crate::wakers::strip_ansi(&stdout_raw);
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                // Model headers are non-indented lines like `gemini-3.1-pro-preview-customtools (gemini-3.1-pro-preview)`
+                if line.starts_with(' ') || line.starts_with('\t') || trimmed.is_empty() || trimmed.starts_with("Available ") {
+                    continue;
                 }
+                let id = trimmed.split_whitespace().next().unwrap_or("");
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
+                    continue;
+                }
+                let label = trimmed
+                    .strip_prefix(id)
+                    .map(str::trim)
+                    .and_then(|rest| rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                push_gemini_model(&mut models, id, label);
+                source = "live";
             }
         }
     }
@@ -1001,7 +1088,7 @@ fn read_gemini_models() -> (Vec<Value>, Option<String>, &'static str, Option<Str
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(name) = v["model"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 default_model = Some(name.to_string());
-                push_model(&mut models, name, name);
+                push_gemini_model(&mut models, name, name);
                 if source == "preset" {
                     source = "cache";
                 }
@@ -1015,10 +1102,12 @@ fn read_gemini_models() -> (Vec<Value>, Option<String>, &'static str, Option<Str
         ("gemini-2.5-flash", "Gemini 2.5 Flash"),
         ("gemini-2.0-flash", "Gemini 2.0 Flash"),
     ] {
-        push_model(&mut models, id, lbl);
+        push_gemini_model(&mut models, id, lbl);
     }
 
-    (models, default_model, source, None)
+    let res = (models, default_model, source, None);
+    *cache.lock().unwrap() = Some((std::time::Instant::now(), res.clone()));
+    res
 }
 
 fn read_hermes_models() -> (Vec<Value>, Option<String>, &'static str, Option<String>) {

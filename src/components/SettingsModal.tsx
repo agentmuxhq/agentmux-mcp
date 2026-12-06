@@ -62,6 +62,11 @@ export default function SettingsModal({
   const [sys, setSys] = useState<SystemStatus | null>(null);
   const [mediaCap, setMediaCap] = useState("50");
   const [mediaMsg, setMediaMsg] = useState<string | null>(null);
+  const [daemonBusy, setDaemonBusy] = useState(false);
+
+  useEffect(() => {
+    setSec(mapSec(initial));
+  }, [initial]);
 
   const loadSettingsAndSys = () => {
     api
@@ -95,7 +100,7 @@ export default function SettingsModal({
     { id: "daemon", label: "Overview & Daemon", icon: Server },
     {
       id: "agents",
-      label: "Agents & Models",
+      label: "Providers & Bots",
       icon: Bot,
       badge: ov.providers.length,
     },
@@ -144,8 +149,8 @@ export default function SettingsModal({
         <div className="min-w-0 flex-1">
           {sec === "daemon" && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 text-xs">
-                Daemon{" "}
+              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/25 p-3 text-xs">
+                <span className="font-medium text-zinc-200">Local Daemon</span>
                 <Badge
                   tone={
                     ov.daemon.startsWith("error")
@@ -157,6 +162,27 @@ export default function SettingsModal({
                 >
                   {ov.daemon}
                 </Badge>
+                <button
+                  type="button"
+                  data-testid="settings-daemon-toggle"
+                  disabled={daemonBusy}
+                  onClick={async () => {
+                    setDaemonBusy(true);
+                    try {
+                      await api.setDaemon(
+                        ov.daemon === "off" || ov.daemon.startsWith("error"),
+                      );
+                      loadSettingsAndSys();
+                    } finally {
+                      setDaemonBusy(false);
+                    }
+                  }}
+                  className={`${btn} ml-auto`}
+                >
+                  {ov.daemon === "off" || ov.daemon.startsWith("error")
+                    ? "Turn on"
+                    : "Turn off"}
+                </button>
               </div>
 
               {sys && (

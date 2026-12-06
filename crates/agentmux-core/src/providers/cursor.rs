@@ -70,6 +70,62 @@ impl Cursor {
     }
 }
 
+pub fn resolve_cli_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (base, effort) = match trimmed.split_once('@') {
+        Some((b, e)) => (b.trim(), Some(e.trim())),
+        None => (trimmed, None),
+    };
+    if base.eq_ignore_ascii_case("auto") {
+        return "auto".to_string();
+    }
+    if effort.is_some_and(|e| e.eq_ignore_ascii_case("standard")) {
+        return base.to_string();
+    }
+
+    // Look up exact `modelId` from Cursor's grouped model catalog (e.g. `grok-4.7` + `high` -> `grok-4.7-high`).
+    let catalog = crate::providers::list_models("cursor");
+    if let Some(models) = catalog["models"].as_array() {
+        if let Some(entry) = models
+            .iter()
+            .find(|m| m["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(base)))
+        {
+            if let Some(levels) = entry["reasoningLevels"].as_array() {
+                if let Some(eff) = effort {
+                    if let Some(found) = levels.iter().find(|l| {
+                        l["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(eff))
+                    }) {
+                        if let Some(mid) = found["modelId"].as_str() {
+                            return mid.to_string();
+                        }
+                    }
+                } else {
+                    // Bare grouped base id (like `grok-4.7` when only `grok-4.7-low/medium/high` exist):
+                    // pick its defaultReasoningLevel's real CLI modelId if "standard" doesn't exist.
+                    let has_std = levels.iter().any(|l| l["id"].as_str() == Some("standard"));
+                    if !has_std {
+                        let def_lvl = entry["defaultReasoningLevel"].as_str();
+                        let picked = def_lvl
+                            .and_then(|dl| levels.iter().find(|l| l["id"].as_str() == Some(dl)))
+                            .or_else(|| levels.first());
+                        if let Some(mid) = picked.and_then(|l| l["modelId"].as_str()) {
+                            return mid.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match effort {
+        Some(e) if !e.is_empty() => format!("{base}-{e}"),
+        _ => base.to_string(),
+    }
+}
+
 impl Provider for Cursor {
     fn info(&self) -> ProviderInfo {
         ProviderInfo { id: "cursor".into(), name: "Cursor".into(), color: "#1C1C1C".into(), hint: "MCP stdio · ~/.cursor/mcp.json".into() }
@@ -116,11 +172,16 @@ impl Provider for Cursor {
             args.extend([s("--workspace"), s(r.workspace)]);
         }
         args.extend([s("--output-format"), s("json")]);
-        if !r.allow_edits {
+        if r.allow_edits {
+            args.push(s("--force"));
+        } else {
             args.push(s("--plan"));
         }
         if let Some(m) = r.model.map(str::trim).filter(|m| !m.is_empty()) {
-            args.extend([s("--model"), s(m)]);
+            let resolved = resolve_cli_model(m);
+            if !resolved.is_empty() {
+                args.extend([s("--model"), resolved]);
+            }
         }
         if !r.session.is_empty() {
             args.extend([s("--resume"), s(r.session)]);
@@ -495,5 +556,17 @@ async fn fetch_cursor_usage(vault: &crate::vault::Vault, profile_id: &str) -> Pr
         note: Some("Could not fetch Cursor period usage (check Cursor login or network); showing AgentMux local run stats.".into()),
         windows: Vec::new(),
         local,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_model_maps_at_effort_to_cursor_hyphenated_model_id() {
+        assert_eq!(resolve_cli_model("grok-4.7@high"), "grok-4.7-high");
+        assert_eq!(resolve_cli_model("auto@high"), "auto");
+        assert_eq!(resolve_cli_model("claude-opus-4-8@standard"), "claude-opus-4-8");
     }
 }

@@ -416,6 +416,16 @@ pub fn tools() -> Vec<Value> {
             &[],
         ),
         tool(
+            "mux_bot_memory",
+            "Read or update your Bot's size-capped MEMORY.md (read, append, replace, remove, compress) synced with AgentMux memory.",
+            json!({
+                "op": {"type": "string", "enum": ["read", "append", "replace", "remove", "compress"]},
+                "content": {"type": "string", "description": "Entry text for append/replace"},
+                "old_text": {"type": "string", "description": "Substring to replace or remove"}
+            }),
+            &["op"],
+        ),
+        tool(
             "mux_settings_get",
             "Read non-secret AgentMux settings (resume.*, model.<agent>.plan/execute, worktree.*, brief.*, engine.guard.threshold, media.max_mb, updates.auto).",
             json!({"key": {"type": "string", "description": "Optional single setting key; omit to list all mutable settings"}}),
@@ -426,6 +436,90 @@ pub fn tools() -> Vec<Value> {
             "Update a whitelisted non-secret AgentMux setting (local agents only; secrets and tunnel tokens cannot be modified here).",
             json!({"key": {"type": "string"}, "value": {"type": "string"}}),
             &["key", "value"],
+        ),
+        tool(
+            "mux_list_routines",
+            "List 24/7 autonomous routines (cron schedules, webhooks, and event triggers) and recent runs.",
+            json!({"bot_id": {"type": "string"}}),
+            &[],
+        ),
+        tool(
+            "mux_create_routine",
+            "Create a 24/7 routine (cron, webhook, or post-run event trigger) assigned to a Bot.",
+            json!({
+                "name": {"type": "string"},
+                "bot_id": {"type": "string"},
+                "room_id": {"type": "string"},
+                "trigger_kind": {"type": "string", "enum": ["cron", "webhook", "event"]},
+                "cron_expr": {"type": "string"},
+                "prompt_template": {"type": "string"},
+                "session_topic": {"type": "string"}
+            }),
+            &["name", "bot_id", "room_id", "prompt_template"],
+        ),
+        tool(
+            "mux_trigger_routine",
+            "Trigger a 24/7 routine immediately as one durable occurrence.",
+            json!({
+                "id": {"type": "string"},
+                "payload_summary": {"type": "string"}
+            }),
+            &["id"],
+        ),
+        tool(
+            "mux_web_search",
+            "Fast zero-browser-RAM organic web search returning titles, URLs, and snippets.",
+            json!({
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "description": "Max results (default 8)"}
+            }),
+            &["query"],
+        ),
+        tool(
+            "mux_web_fetch",
+            "Fast zero-browser-RAM HTTP web page reader returning clean readable text.",
+            json!({
+                "url": {"type": "string"},
+                "max_chars": {"type": "integer"}
+            }),
+            &["url"],
+        ),
+        tool(
+            "mux_browser_open",
+            "Open a URL in a named persistent browser profile (respects per-bot ACLs and human Take Over control lease).",
+            json!({
+                "profile": {"type": "string", "description": "Named profile id/slug (e.g. research or work-logins)"},
+                "url": {"type": "string"}
+            }),
+            &["profile", "url"],
+        ),
+        tool(
+            "mux_browser_input",
+            "Interact with the active browser session (click, type, key, scroll). Rejected with human_has_control if owner clicked Take Over.",
+            json!({
+                "profile": {"type": "string"},
+                "kind": {"type": "string", "enum": ["click", "type", "key", "scroll"]},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "text": {"type": "string"},
+                "key": {"type": "string"}
+            }),
+            &["profile", "kind"],
+        ),
+        tool(
+            "mux_browser_screenshot",
+            "Capture the current browser tab frame and metadata.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "mux_media_ffmpeg",
+            "Run bounded ffmpeg media processing (fast stream-copy trim, re-encode, or audio extraction).",
+            json!({
+                "args": {"type": "array", "items": {"type": "string"}},
+                "output_path": {"type": "string"}
+            }),
+            &["args", "output_path"],
         ),
     ]
 }
@@ -505,7 +599,12 @@ pub async fn handle_scoped(core: &Arc<Core>, ctx: &CallerCtx, req: Value, allowe
             reply(json!({"tools": list}))
         }
         "tools/call" => {
-            let name = params["name"].as_str().unwrap_or("").to_string();
+            let raw_name = params["name"].as_str().unwrap_or("");
+            let name = if let Some(rest) = raw_name.strip_prefix("mesh_") {
+                format!("mux_{rest}")
+            } else {
+                raw_name.to_string()
+            };
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let _ = core.vault.touch_provider(&ctx.agent);
             let t0 = std::time::Instant::now();
@@ -586,12 +685,38 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
             Ok(json!({"agent": ctx.agent, "name": core.vault.agent_name(&ctx.agent), "registered": me["registered"], "description": me["description"], "cwd": ctx.cwd, "room": room}))
         }
         "mux_contacts" => {
-            let mut ps = core.vault.providers()?;
-            for p in ps.iter_mut() {
-                p["you"] = json!(p["id"] == ctx.agent.as_str());
-                p["connected"] = json!(p["connectedAt"].is_string());
+            let ps = core.vault.providers()?;
+            let bots = core.vault.list_bots().unwrap_or_default();
+            if bots.is_empty() {
+                let mut out = ps;
+                for p in out.iter_mut() {
+                    p["you"] = json!(p["id"] == ctx.agent.as_str());
+                    p["connected"] = json!(p["connectedAt"].is_string());
+                }
+                return Ok(json!(out));
             }
-            Ok(json!(ps))
+            let out: Vec<Value> = bots
+                .into_iter()
+                .filter(|b| b.enabled)
+                .map(|b| {
+                    let prov = ps.iter().find(|p| p["id"] == b.primary_provider.as_str());
+                    json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "role": b.role,
+                        "harness": b.harness,
+                        "primaryProvider": b.primary_provider,
+                        "primaryModel": b.primary_model,
+                        "fallbacksCount": b.fallbacks.len(),
+                        "canEdit": b.can_edit,
+                        "isDefault": b.is_default,
+                        "wakeKind": prov.and_then(|p| p["wakeKind"].as_str()).unwrap_or("cli"),
+                        "connected": prov.is_some_and(|p| p["connectedAt"].is_string()),
+                        "you": b.id == ctx.agent.as_str(),
+                    })
+                })
+                .collect();
+            Ok(json!(out))
         }
         "mux_list_rooms" => {
             let mut rooms = vec![];
@@ -1100,6 +1225,100 @@ async fn call_tool(core: &Arc<Core>, ctx: &CallerCtx, name: &str, a: &Value) -> 
                 content,
             )?;
             Ok(json!({"saved": saved}))
+        }
+        "mux_bot_memory" => {
+            let op = arg_str(a, "op").unwrap_or("read");
+            let bot = core
+                .vault
+                .resolve_bot(&ctx.agent)?
+                .ok_or_else(|| anyhow::anyhow!("unknown bot '{}'", ctx.agent))?;
+            if op == "compress" {
+                return crate::harness::compress_bot_memory(&core.vault, &bot).await;
+            }
+            crate::bots::mutate_bot_memory(
+                &core.vault,
+                &bot,
+                op,
+                arg_str(a, "content"),
+                arg_str(a, "old_text"),
+            )
+        }
+        "mux_list_routines" => {
+            let bot_id = arg_str(a, "bot_id");
+            let routines = core.vault.list_routines(bot_id)?;
+            let runs = core.vault.list_routine_runs(None, 20)?;
+            Ok(json!({ "routines": routines, "recentRuns": runs }))
+        }
+        "mux_create_routine" => {
+            let created = core.vault.create_routine(a)?;
+            core.emit("routine", json!({"action": "created", "id": created.id}));
+            Ok(serde_json::to_value(created)?)
+        }
+        "mux_trigger_routine" => {
+            let id = arg_str(a, "id").ok_or_else(|| anyhow::anyhow!("missing routine id"))?;
+            let routine = core
+                .vault
+                .get_routine(id)?
+                .ok_or_else(|| anyhow::anyhow!("unknown routine '{id}'"))?;
+            let occ_id = format!("mcp:{}:{}", id, uuid::Uuid::new_v4().simple());
+            match crate::routines::enqueue_occurrence(core, &routine, &occ_id, "manual", arg_str(a, "payload_summary"), 0)? {
+                crate::routines::DispatchOutcome::Started { run_id, ticket_id, occurrence_id } => {
+                    Ok(json!({"status": "started", "runId": run_id, "ticketId": ticket_id, "occurrenceId": occurrence_id}))
+                }
+                crate::routines::DispatchOutcome::Duplicate { occurrence_id } => {
+                    Ok(json!({"status": "duplicate", "occurrenceId": occurrence_id}))
+                }
+                crate::routines::DispatchOutcome::ChainLimitReached { hop } => {
+                    Ok(json!({"status": "chain_limit_reached", "hop": hop}))
+                }
+            }
+        }
+        "mux_web_search" => {
+            let q = arg_str(a, "query").ok_or_else(|| anyhow::anyhow!("missing query"))?;
+            let lim = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            crate::browser::web_search(q, lim).await
+        }
+        "mux_web_fetch" => {
+            let url = arg_str(a, "url").ok_or_else(|| anyhow::anyhow!("missing url"))?;
+            let max_c = a.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(12000) as usize;
+            crate::browser::web_fetch(url, max_c).await
+        }
+        "mux_browser_open" => {
+            let p_id = arg_str(a, "profile").unwrap_or("research");
+            let url = arg_str(a, "url").ok_or_else(|| anyhow::anyhow!("missing url"))?;
+            let profile = core
+                .vault
+                .get_browser_profile(p_id)?
+                .ok_or_else(|| anyhow::anyhow!("unknown browser profile '{p_id}'"))?;
+            crate::browser::navigate(core, &profile, &ctx.agent, url).await
+        }
+        "mux_browser_input" => {
+            let p_id = arg_str(a, "profile").unwrap_or("research");
+            let kind = arg_str(a, "kind").ok_or_else(|| anyhow::anyhow!("missing input kind"))?;
+            let profile = core
+                .vault
+                .get_browser_profile(p_id)?
+                .ok_or_else(|| anyhow::anyhow!("unknown browser profile '{p_id}'"))?;
+            crate::browser::dispatch_input(
+                core,
+                Some(&profile),
+                &ctx.agent,
+                kind,
+                a.get("x").and_then(|v| v.as_f64()),
+                a.get("y").and_then(|v| v.as_f64()),
+                arg_str(a, "text"),
+                arg_str(a, "key"),
+            )
+            .await
+        }
+        "mux_browser_screenshot" => crate::browser::capture_frame(Some(core)).await,
+        "mux_media_ffmpeg" => {
+            let ff_args: Vec<String> = a
+                .get("args")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let out_path = arg_str(a, "output_path").ok_or_else(|| anyhow::anyhow!("missing output_path"))?;
+            crate::browser::run_ffmpeg(&ff_args, std::path::Path::new(out_path)).await
         }
         "mux_memories" => {
             let remote = crate::providers::remote_access(&ctx.agent);

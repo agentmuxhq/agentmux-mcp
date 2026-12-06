@@ -62,9 +62,27 @@ export function AgentPicker({
   const wrapRef = useRef<HTMLDivElement>(null);
   useDismiss(open, setOpen, wrapRef);
 
-  const all = ov.providers.filter((p) => p.id !== exclude);
-  const inRoom = all.filter((p) => members.includes(p.id));
-  const rest = all.filter((p) => !members.includes(p.id));
+  const botsList = ov.bots && ov.bots.length > 0 ? ov.bots : null;
+  const items = botsList
+    ? botsList
+        .filter((b) => b.enabled && b.id !== exclude)
+        .map((b) => {
+          const prov = ov.providers.find((p) => p.id === b.primaryProvider);
+          return {
+            id: b.id,
+            subtitle: `${b.role} · ${b.harness === "hermes" ? "hermes" : b.primaryModel || b.primaryProvider}${!b.canEdit ? " · read-only" : ""}`,
+            connected: Boolean(prov?.connectedAt),
+          };
+        })
+    : ov.providers
+        .filter((p) => p.id !== exclude)
+        .map((p) => ({
+          id: p.id,
+          subtitle: `@${p.id} · ${p.connectionMethod ?? (p.wakeKind === "cli" ? "headless" : p.wakeKind)}`,
+          connected: Boolean(p.connectedAt),
+        }));
+  const inRoom = items.filter((p) => members.includes(p.id));
+  const rest = items.filter((p) => !members.includes(p.id));
 
   const renderTrigger = () => {
     if (value === "none") {
@@ -92,12 +110,13 @@ export function AgentPicker({
     );
   };
 
-  const renderRow = (p: Overview["providers"][number]) => {
+  const renderRow = (p: { id: string; subtitle: string; connected: boolean }) => {
     const meta = agentMeta(p.id);
     const active = value === p.id;
     return (
       <button
         key={p.id}
+        data-testid={`agent-picker-item-${p.id}`}
         type="button"
         onClick={() => {
           onChange(p.id);
@@ -113,10 +132,10 @@ export function AgentPicker({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span className="truncate font-medium">{meta.name}</span>
-            <Dot on={Boolean(p.connectedAt)} />
+            <Dot on={p.connected} />
           </div>
           <div className="truncate font-mono text-[10px] text-zinc-500">
-            @{p.id} · {p.connectionMethod ?? (p.wakeKind === "cli" ? "headless" : p.wakeKind)}
+            {p.subtitle}
           </div>
         </div>
         {active && <Check size={13} className="shrink-0 text-emerald-400" />}
@@ -219,8 +238,10 @@ export function ModelPicker({
   agent,
   info,
   value,
+  effort,
   loading,
   onChange,
+  onEffortChange,
   onRefresh,
   onCustom,
   direction = "up",
@@ -228,8 +249,10 @@ export function ModelPicker({
   agent: string;
   info?: AgentModels;
   value: string;
+  effort?: string;
   loading: boolean;
   onChange: (model: string) => void;
+  onEffortChange?: (effortId: string, fullModelId: string) => void;
   onRefresh: () => void;
   onCustom: () => void;
   direction?: "up" | "down";
@@ -252,12 +275,15 @@ export function ModelPicker({
     );
   }
 
-  const findBaseOption = (val: string) =>
-    info.models.find(
+  const findBaseOption = (val: string) => {
+    const bare = val.split("@")[0];
+    return info.models.find(
       (m) =>
         m.id === val ||
+        m.id === bare ||
         m.reasoningLevels?.some((l) => l.modelId === val),
     );
+  };
 
   const activeOption = findBaseOption(value);
   const displayLabel = value
@@ -274,9 +300,15 @@ export function ModelPicker({
       m.label.toLowerCase().includes(q),
   );
 
-  const activeLevel = activeOption?.reasoningLevels?.find(
-    (l) => l.modelId === value,
-  );
+  const [, valueEffort] = value.split("@");
+  const effectiveEffort = effort || valueEffort || "";
+  const activeLevel =
+    (effectiveEffort
+      ? activeOption?.reasoningLevels?.find(
+          (l) => l.id.toLowerCase() === effectiveEffort.toLowerCase(),
+        )
+      : undefined) ??
+    activeOption?.reasoningLevels?.find((l) => l.modelId === value);
   const levels = activeOption?.reasoningLevels ?? [];
 
   return (
@@ -458,7 +490,11 @@ export function ModelPicker({
           levels={levels}
           activeId={activeLevel?.id ?? activeOption?.defaultReasoningLevel ?? levels[0]?.id ?? ""}
           value={value}
-          onChange={onChange}
+          effort={effectiveEffort || undefined}
+          onChange={(lvl) => {
+            if (onEffortChange) onEffortChange(lvl.id, lvl.modelId);
+            else onChange(lvl.modelId);
+          }}
           direction={direction}
         />
       )}
@@ -470,13 +506,15 @@ function ThinkingPicker({
   levels,
   activeId,
   value,
+  effort,
   onChange,
   direction = "up",
 }: {
   levels: NonNullable<AgentModels["models"][number]["reasoningLevels"]>;
   activeId: string;
   value: string;
-  onChange: (modelId: string) => void;
+  effort?: string;
+  onChange: (lvl: NonNullable<AgentModels["models"][number]["reasoningLevels"]>[number]) => void;
   direction?: "up" | "down";
 }) {
   const [open, setOpen] = useState(false);
@@ -484,6 +522,7 @@ function ThinkingPicker({
   useDismiss(open, setOpen, wrapRef);
 
   const active =
+    (effort ? levels.find((l) => l.id === effort) : undefined) ??
     levels.find((l) => l.modelId === value) ??
     levels.find((l) => l.id === activeId) ??
     levels[0];
@@ -492,6 +531,7 @@ function ThinkingPicker({
     <div ref={wrapRef} className="relative">
       <button
         type="button"
+        data-testid="thinking-effort-picker"
         onClick={() => setOpen((o) => !o)}
         className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] px-2.5 py-1 text-xs text-zinc-300 transition hover:border-white/25 hover:bg-white/[0.06]"
         title="Thinking / reasoning level for this model"
@@ -514,13 +554,15 @@ function ThinkingPicker({
             Thinking level
           </div>
           {levels.map((l) => {
-            const isSel = l.modelId === value || (!value && l.id === activeId);
+            const isSel = effort
+              ? l.id === effort || (!effort && l.id === activeId)
+              : l.modelId === value || (!value && l.id === activeId);
             return (
               <button
                 key={l.id}
                 type="button"
                 onClick={() => {
-                  onChange(l.modelId);
+                  onChange(l);
                   setOpen(false);
                 }}
                 className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${

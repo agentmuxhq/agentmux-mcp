@@ -77,6 +77,8 @@ pub const ASK_TOOLS: &[&str] = &["mux_ask_peer", "mux_get_reply", "mux_approve",
 /// Per bot: at most this many new questions to other agents per hour.
 pub const MAX_ASKS_PER_HOUR: usize = 30;
 const CF_TOKEN_SECRET: &str = "cloudflare-tunnel-token";
+const OWNER_TOKEN_SECRET: &str = "web-owner-token";
+const OWNER_COOKIE_NAME: &str = "meshbot_owner";
 /// The last permanent tunnel config that worked (JSON), and the host the user chose to give up.
 const LAST_GOOD: &str = "tunnel.last_good";
 const LOST_DISMISSED: &str = "tunnel.last_good_dismissed";
@@ -1449,14 +1451,71 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
     }
 
     pub async fn serve_http(self: Arc<Self>) -> Result<()> {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port()));
+        let bind_all = std::env::var("MESHBOT_BIND_ALL").as_deref() == Ok("1")
+            || std::env::var("AGENTMUX_BIND_ALL").as_deref() == Ok("1");
+        let ip = if bind_all { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
+        let addr = SocketAddr::from((ip, port()));
         let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
         *self.http.lock().unwrap() = Some(addr.to_string());
-        tracing::info!("agentmux http gateway on http://{addr}/mcp");
+        tracing::info!("meshbot http gateway on http://{addr}/mcp (web_ui={})", crate::web_assets::web_ui_enabled());
         self.emit();
-        let app = Router::new().route("/mcp", post(mcp_post)).route("/healthz", get(healthz)).with_state(self);
+        let app = build_router(self);
         axum::serve(listener, app).await?;
         Ok(())
+    }
+
+    /// Return (creating if absent) the Browser Owner Session token used to unlock `/api/rpc` and `/api/events`.
+    /// Completely separate from Remote Bot MCP tokens (`agmx_...`) and Routine Webhook secrets.
+    pub fn owner_token(&self) -> Result<String> {
+        if let Ok(v) = std::env::var("MESHBOT_OWNER_TOKEN").or_else(|_| std::env::var("AGENTMUX_OWNER_TOKEN")) {
+            let trimmed = v.trim().to_string();
+            if !trimmed.is_empty() {
+                return Ok(trimmed);
+            }
+        }
+        if let Some(tok) = secrets::get(OWNER_TOKEN_SECRET)? {
+            if !tok.trim().is_empty() {
+                return Ok(tok);
+            }
+        }
+        let tok = format!("mb_own_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        secrets::set(OWNER_TOKEN_SECRET, &tok)?;
+        Ok(tok)
+    }
+
+    pub fn rotate_owner_token(&self) -> Result<String> {
+        let tok = format!("mb_own_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        secrets::set(OWNER_TOKEN_SECRET, &tok)?;
+        Ok(tok)
+    }
+
+    /// True ONLY when the caller presents the exact Browser Owner Session token via
+    /// `Authorization: Bearer <token>` or `Cookie: meshbot_owner=<token>`.
+    /// Remote bot tokens (`agmx_...`) and webhook secrets are ALWAYS rejected here.
+    pub fn verify_owner(&self, headers: &HeaderMap) -> bool {
+        let Ok(expected) = self.owner_token() else {
+            return false;
+        };
+        if let Some(bearer) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+        {
+            if !bearer.is_empty() && ct_eq(bearer.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+        if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+            for part in cookie_hdr.split(';') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    if k.trim() == OWNER_COOKIE_NAME && ct_eq(v.trim().as_bytes(), expected.as_bytes()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn host_allowed(&self, headers: &HeaderMap) -> bool {
@@ -1465,6 +1524,11 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
         let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map(|(h, _)| h).unwrap_or(&host);
         if matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
             return true;
+        }
+        if let Ok(allowed) = std::env::var("MESHBOT_PUBLIC_HOST") {
+            if allowed.eq_ignore_ascii_case(name) {
+                return true;
+            }
         }
         let t = self.tunnel.lock().unwrap();
         t.url.as_deref().and_then(|u| u.strip_prefix("https://")).is_some_and(|h| h.eq_ignore_ascii_case(name))
@@ -1537,7 +1601,244 @@ Delete that DNS record in the Cloudflare dashboard, then use a subdomain of {zon
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({"ok": true, "service": "agentmux"}))
+    Json(json!({"ok": true, "service": "meshbot"}))
+}
+
+pub fn build_router(state: Arc<Gateway>) -> Router {
+    let mut r = Router::new()
+        .route("/mcp", post(mcp_post))
+        .route("/healthz", get(healthz))
+        .route("/webhooks/routine/{id}", post(routine_webhook_post))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/rpc", post(api_rpc))
+        .route("/api/events", get(api_events));
+
+    if crate::web_assets::web_ui_enabled() || crate::web_assets::has_web_bundle() {
+        r = r
+            .route("/", get(web_root))
+            .route("/{*path}", get(web_fallback));
+    }
+
+    r.with_state(state)
+}
+
+async fn web_root() -> Response {
+    crate::web_assets::serve("index.html")
+}
+
+async fn web_fallback(axum::extract::Path(path): axum::extract::Path<String>) -> Response {
+    crate::web_assets::serve(&path)
+}
+
+async fn auth_me(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    if !g.host_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "unexpected Host header").into_response();
+    }
+    let authed = g.verify_owner(&headers);
+    Json(json!({
+        "authenticated": authed,
+        "webEnabled": crate::web_assets::web_ui_enabled(),
+        "hasWebBundle": crate::web_assets::has_web_bundle(),
+    }))
+    .into_response()
+}
+
+async fn auth_login(State(g): State<Arc<Gateway>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !g.host_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "unexpected Host header").into_response();
+    }
+    if !g.admit() {
+        return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+    }
+    let presented = body.get("token").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let Ok(expected) = g.owner_token() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "owner token store unavailable").into_response();
+    };
+    if presented.is_empty() || !ct_eq(presented.as_bytes(), expected.as_bytes()) {
+        g.note_bad_token();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid owner access token"})),
+        )
+            .into_response();
+    }
+    let cookie = format!("{OWNER_COOKIE_NAME}={expected}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({"authenticated": true})),
+    )
+        .into_response()
+}
+
+async fn auth_logout() -> Response {
+    let cookie = format!("{OWNER_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({"authenticated": false})),
+    )
+        .into_response()
+}
+
+/// 3rd credential boundary: strictly validates `am_routine.webhook_secret` for that routine ID
+/// (accepts Bearer or `X-MeshBot-Secret` or `X-MeshBot-Signature: sha256=<hex>`), deduplicates
+/// retries via deterministic SHA-256 `occurrence_id`, and rejects Owner & Bot MCP tokens.
+async fn routine_webhook_post(
+    State(g): State<Arc<Gateway>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !g.host_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "unexpected Host header").into_response();
+    }
+    if !g.admit() {
+        return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+    }
+    let Ok(Some(routine)) = g.core.vault.get_routine(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown routine"}))).into_response();
+    };
+    let Some(expected) = routine.webhook_secret.as_deref().filter(|s| !s.is_empty()) else {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "routine does not accept webhook triggers"}))).into_response();
+    };
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    let x_secret = headers
+        .get("X-MeshBot-Secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let sig_ok = headers
+        .get("X-MeshBot-Signature")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("sha256="))
+        .is_some_and(|hex_sig| {
+            use hmac::{Hmac, KeyInit, Mac};
+            let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(expected.as_bytes()) else {
+                return false;
+            };
+            mac.update(&body);
+            let computed = mac
+                .finalize()
+                .into_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            ct_eq(hex_sig.trim().as_bytes(), computed.as_bytes())
+        });
+    let token_ok = bearer.is_some_and(|t| ct_eq(t.as_bytes(), expected.as_bytes()))
+        || x_secret.is_some_and(|t| ct_eq(t.as_bytes(), expected.as_bytes()))
+        || sig_ok;
+    if !token_ok {
+        g.note_bad_token();
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({"error": "invalid webhook secret"})),
+        )
+            .into_response();
+    }
+    if !routine.enabled {
+        return (StatusCode::CONFLICT, Json(json!({"error": "routine is disabled"}))).into_response();
+    }
+
+    use sha2::Digest;
+    let body_text = String::from_utf8_lossy(&body).to_string();
+    let dedup_key = headers
+        .get("X-Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            sha2::Sha256::digest(&body)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
+    let occ_id = format!("wh:{}:{}", routine.id, dedup_key);
+    let summary = crate::memory::clip(&body_text, 1200);
+    match crate::routines::enqueue_occurrence(&g.core, &routine, &occ_id, "webhook", Some(&summary), 0) {
+        Ok(crate::routines::DispatchOutcome::Started { run_id, ticket_id, occurrence_id }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"status": "started", "runId": run_id, "ticketId": ticket_id, "occurrenceId": occurrence_id})),
+        )
+            .into_response(),
+        Ok(crate::routines::DispatchOutcome::Duplicate { occurrence_id }) => (
+            StatusCode::OK,
+            Json(json!({"status": "deduped", "deduped": true, "occurrenceId": occurrence_id})),
+        )
+            .into_response(),
+        Ok(crate::routines::DispatchOutcome::ChainLimitReached { hop }) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": format!("chain hop limit ({hop}) reached")})),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_rpc(State(g): State<Arc<Gateway>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !g.host_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "unexpected Host header").into_response();
+    }
+    if !g.admit() {
+        return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+    }
+    if !g.verify_owner(&headers) {
+        g.note_bad_token();
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({"error": "Owner authentication required (remote bot and webhook credentials are rejected on /api/rpc)"})),
+        )
+            .into_response();
+    }
+    let Some(cmd) = body.get("cmd").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing cmd"}))).into_response();
+    };
+    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+    match crate::rpc::dispatch(&g.core, Some(&g), "web", cmd, args).await {
+        Ok(val) => Json(json!({ "ok": true, "result": val })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_events(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    if !g.host_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "unexpected Host header").into_response();
+    }
+    if !g.verify_owner(&headers) {
+        g.note_bad_token();
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            "owner authentication required",
+        )
+            .into_response();
+    }
+    let rx = g.core.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(val) => {
+                    let data = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
+                    let ev = axum::response::sse::Event::default().event("mux").data(data);
+                    return Some((Ok::<_, std::convert::Infallible>(ev), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }
 
 async fn mcp_post(State(g): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
